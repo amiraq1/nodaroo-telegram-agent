@@ -638,30 +638,51 @@ MAX_CHAT_TURNS = 40
 
 def chat_lock(chat_id):
     with _state_lock:
-        return _chat_locks.setdefault(chat_id, threading.Lock())
+        return _chat_locks.setdefault(chat_id, threading.RLock())
+
+
+def _tracked_chat_ids():
+    """Every chat holding state, oldest first, from all per-chat stores."""
+    ids, seen = [], set()
+    for key in user_chats:
+        cid = key[0] if isinstance(key, tuple) else key
+        if cid not in seen:
+            seen.add(cid)
+            ids.append(cid)
+    for mapping in (forced_skill, injected_skills, chat_turns,
+                    plain_mode_chats, _chat_locks):
+        for cid in mapping:
+            if cid not in seen:
+                seen.add(cid)
+                ids.append(cid)
+    return ids
+
+
+def _drop_chat_state(cid):
+    user_chats.pop((cid, True), None)
+    user_chats.pop((cid, False), None)
+    user_chats.pop(cid, None)
+    forced_skill.pop(cid, None)
+    injected_skills.pop(cid, None)
+    chat_turns.pop(cid, None)
+    plain_mode_chats.discard(cid)
+    lock = _chat_locks.get(cid)
+    if lock is None:
+        return
+    if lock.acquire(blocking=False):
+        lock.release()
+        _chat_locks.pop(cid, None)
+    # A lock held by another thread is evicted when that chat goes idle.
 
 
 def _prune_state(keep_chat_id=None):
-    """Evict oldest per-chat state beyond the cap (bounded growth)."""
+    """Evict the oldest per-chat state beyond the cap (bounded growth)."""
     with _state_lock:
-        chat_ids = []
-        for key in list(user_chats):
-            cid = key[0] if isinstance(key, tuple) else key
-            if cid not in chat_ids:
-                chat_ids.append(cid)
-        for cid in chat_ids:
-            if len(chat_ids) <= MAX_TRACKED_CHATS:
-                break
-            if cid == keep_chat_id:
-                continue
-            chat_ids.remove(cid)
-            user_chats.pop((cid, True), None)
-            user_chats.pop((cid, False), None)
-            forced_skill.pop(cid, None)
-            injected_skills.pop(cid, None)
-            chat_turns.pop(cid, None)
-            plain_mode_chats.discard(cid)
-            _chat_locks.pop(cid, None)
+        ids = _tracked_chat_ids()
+        excess = len(ids) - MAX_TRACKED_CHATS
+        evict = [cid for cid in ids if cid != keep_chat_id][:max(0, excess)]
+        for cid in evict:
+            _drop_chat_state(cid)
         now = time.time()
         for uid in list(message_times):
             times = message_times[uid]
@@ -687,11 +708,12 @@ def get_chat(chat_id, with_tools=True):
 
 
 def clear_chat(chat_id):
-    user_chats.pop((chat_id, True), None)
-    user_chats.pop((chat_id, False), None)
-    user_chats.pop(chat_id, None)
-    chat_turns.pop(chat_id, None)
-    plain_mode_chats.discard(chat_id)
+    with chat_lock(chat_id):  # wait for any in-flight turn on this chat
+        user_chats.pop((chat_id, True), None)
+        user_chats.pop((chat_id, False), None)
+        user_chats.pop(chat_id, None)
+        chat_turns.pop(chat_id, None)
+        plain_mode_chats.discard(chat_id)
 
 
 def rate_limited(user_id):
