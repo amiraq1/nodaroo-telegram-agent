@@ -169,7 +169,7 @@ def install_fakes():
 
     google_mod = types.ModuleType("google")
     genai_mod = types.ModuleType("google.genai")
-    genai_mod.Client = lambda api_key=None: FAKE_CLIENT
+    genai_mod.Client = lambda api_key=None, **kwargs: FAKE_CLIENT
     genai_mod.types = _FakeTypes()
     google_mod.genai = genai_mod
     sys.modules["google"] = google_mod
@@ -207,6 +207,8 @@ def bot_mod(_main_module, tmp_path, monkeypatch):
     m.forced_skill.clear()
     m.injected_skills.clear()
     m._mcp_declarations = None
+    m._unauth_last_reply.clear()
+    m._mcp_approvals.clear()
 
     m.client.reset()
     m.bot.calls.clear()

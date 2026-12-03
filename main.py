@@ -13,10 +13,13 @@ owner entered them himself in the panel. Rollback: set PY_FILE back to bot.py.
 """
 
 import ast
+import hashlib
+import hmac
 import json
 import os
 import re
 import threading
+import uuid
 import time
 import urllib.error
 import urllib.parse
@@ -28,13 +31,48 @@ import telebot
 from google import genai
 from google.genai import types
 
-MODEL = "gemini-3.5-flash-lite"
-MAX_INPUT_CHARS = 8000
-MAX_REPLY_CHARS = 12000
-MAX_REPLY_CHUNKS = 6
+def _env_str(name, default):
+    value = os.environ.get(name, "").strip()
+    return value if value else default
+
+
+def _env_int(name, default, minimum=1, maximum=None):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(
+            f"{name} must be an integer, got {raw!r}"
+        ) from None
+    if value < minimum:
+        raise RuntimeError(
+            f"{name} must be >= {minimum}, got {value}"
+        )
+    if maximum is not None and value > maximum:
+        raise RuntimeError(
+            f"{name} must be <= {maximum}, got {value}"
+        )
+    return value
+
+
+MODEL = _env_str("MODEL", "gemini-3.5-flash-lite")
+MAX_INPUT_CHARS = _env_int("MAX_INPUT_CHARS", 8000, minimum=1)
+MAX_REPLY_CHARS = _env_int("MAX_REPLY_CHARS", 12000, minimum=1)
+MAX_REPLY_CHUNKS = _env_int("MAX_REPLY_CHUNKS", 6, minimum=1)
 TRUNCATION_NOTE = "\n\n…(اقتصرت الإجابة على الحد الأقصى للطول.)"
-RATE_LIMIT_PER_HOUR = 30
-COOLDOWN_SECONDS = 2
+RATE_LIMIT_PER_HOUR = _env_int("RATE_LIMIT_PER_HOUR", 30, minimum=1)
+COOLDOWN_SECONDS = _env_int("COOLDOWN_SECONDS", 2, minimum=0)
+MCP_TIMEOUT = _env_int("MCP_TIMEOUT", 30, minimum=1)
+MCP_MAX_RESULT_CHARS = _env_int("MCP_MAX_RESULT_CHARS", 12000, minimum=1)
+MCP_MAX_ROUNDS = _env_int("MCP_MAX_ROUNDS", 4, minimum=1)
+MAX_TRACKED_CHATS = _env_int("MAX_TRACKED_CHATS", 50, minimum=1)
+MAX_CHAT_TURNS = _env_int("MAX_CHAT_TURNS", 40, minimum=1)
+GEMINI_TIMEOUT_SECONDS = _env_int("GEMINI_TIMEOUT_SECONDS", 120, minimum=1)
+UNAUTHORIZED_REPLY_COOLDOWN = _env_int("UNAUTHORIZED_REPLY_COOLDOWN", 300, minimum=0)
+
+STARTED_AT = time.time()
 
 
 def _read_bot_py_values():
@@ -61,6 +99,7 @@ def _read_bot_py_values():
             for target in targets:
                 if isinstance(target, ast.Name) and target.id in (
                     "TELEGRAM_TOKEN", "GEMINI_API_KEY", "ALLOWED_USER_IDS",
+                    "OWNER_CLAIM_TOKEN",
                 ):
                     values[target.id] = str(value.value).strip()
     return values
@@ -83,21 +122,32 @@ def load_secrets():
     token = os.environ.get("TELEGRAM_TOKEN", "").strip()
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     allowed_raw = os.environ.get("ALLOWED_USER_IDS", "").strip()
-    if not (token and api_key and allowed_raw):
+    claim_token = os.environ.get("OWNER_CLAIM_TOKEN", "").strip()
+    if not (token and api_key and (allowed_raw or claim_token)):
         # bot.py is optional: env-only deployments must not need it.
         values = _read_bot_py_values()
         token = token or values.get("TELEGRAM_TOKEN", "")
         api_key = api_key or values.get("GEMINI_API_KEY", "")
         allowed_raw = allowed_raw or values.get("ALLOWED_USER_IDS", "")
+        claim_token = claim_token or values.get("OWNER_CLAIM_TOKEN", "")
     if not token or not api_key:
         raise RuntimeError(
             "Missing TELEGRAM_TOKEN or GEMINI_API_KEY "
             "(set the environment variables or bot.py)"
         )
-    return token, api_key, parse_allowed_user_ids(allowed_raw)
+    return token, api_key, parse_allowed_user_ids(allowed_raw), claim_token
 
 
-TELEGRAM_TOKEN, GEMINI_API_KEY, ALLOWED_USER_IDS = load_secrets()
+TELEGRAM_TOKEN, GEMINI_API_KEY, ALLOWED_USER_IDS, OWNER_CLAIM_TOKEN = load_secrets()
+
+# Startup warning for the /claim bootstrap window (D3).
+if not ALLOWED_USER_IDS and not OWNER_CLAIM_TOKEN:
+    print(
+        "WARNING: OWNER_CLAIM_TOKEN is not set and ALLOWED_USER_IDS is empty; "
+        "/claim is open to the first private-chat sender. Set "
+        "ALLOWED_USER_IDS (preferred) or OWNER_CLAIM_TOKEN for production.",
+        flush=True,
+    )
 
 # ------------------------------------------------------------ Owner gate ---
 # Only the owner may use the bot. Set ALLOWED_USER_IDS (env or bot.py), or
@@ -125,14 +175,31 @@ def is_authorized(message):
 
 def gate(message):
     """True if the sender may use the bot; otherwise explain and return False."""
+    user = getattr(message, "from_user", None)
     if is_authorized(message):
         return True
     if not ALLOWED_USER_IDS and _claimed_owner() is None:
-        bot.reply_to(message, "هذا البوت خاص. إذا أنت صاحبه اكتب /claim "
-                              "بمحادثة خاصة حتى تصير المالك.")
+        # N9: throttle the explanatory reply per user id so the bot cannot be
+        # used as a reflection amplifier, while still allowing first contact.
+        uid = getattr(user, "id", None)
+        if uid is not None:
+            now = time.time()
+            with _state_lock:
+                last = _unauth_last_reply.get(uid, 0)
+                if now - last < UNAUTHORIZED_REPLY_COOLDOWN:
+                    return False
+                _unauth_last_reply[uid] = now
+        try:
+            bot.reply_to(message, "هذا البوت خاص. إذا أنت صاحبه اكتب /claim "
+                                  "بمحادثة خاصة حتى تصير المالك.")
+        except Exception as error:
+            log_error("gate", error)
     return False
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options={"timeout": GEMINI_TIMEOUT_SECONDS * 1000},
+)
 
 SYSTEM_PROMPT = """
 أنت وكيل ذكاء اصطناعي ومساعد تقني خبير، مختص خصوصًا بالبرمجة وتصحيح الأخطاء.
@@ -273,11 +340,6 @@ MCP_DEFAULT_SERVERS = [{
     "url": "https://mcp.parallel.ai/mcp",
     "tools": ["web_search", "web_fetch"],
 }]
-MCP_TIMEOUT = 30
-MCP_MAX_RESULT_CHARS = 12000
-MCP_MAX_ROUNDS = 4
-
-
 MCP_ALLOWED_SCHEMES = {"http", "https"}
 
 
@@ -290,6 +352,10 @@ class McpServer:
             raise ValueError(
                 f"MCP {self.name}: url must be http(s) with a host")
         self.allowed = [str(t) for t in config.get("tools") or []]
+        self.allow_all = "*" in self.allowed
+        ro = config.get("readOnly") or config.get("read_only") or \
+            config.get("readOnlyTools") or []
+        self.read_only_tools = {str(t) for t in ro}
         self.auth_env = str(config.get("auth_env") or "")
         self.session_id = None
         self.tools = {}          # tool name -> MCP tool definition
@@ -351,7 +417,7 @@ class McpServer:
         result = self._call("tools/list")
         self.tools = {
             tool["name"]: tool for tool in result.get("tools") or []
-            if not self.allowed or tool["name"] in self.allowed
+            if self.allow_all or not self.allowed or tool["name"] in self.allowed
         }
         return self.tools
 
@@ -381,7 +447,11 @@ class McpServer:
 
 
 def _mcp_entry_valid(entry):
-    """http(s) URL with a host, plus an explicit non-empty tool allowlist."""
+    """http(s) URL with a host, plus an explicit non-empty tool allowlist.
+
+    D1: ``"tools": ["*"]`` is an explicit escape hatch that exposes every
+    tool the server offers; it is accepted but logged prominently at startup.
+    """
     if not isinstance(entry, dict):
         return False
     url = entry.get("url")
@@ -391,7 +461,9 @@ def _mcp_entry_valid(entry):
     if parts.scheme.lower() not in MCP_ALLOWED_SCHEMES or not parts.hostname:
         return False
     tools = entry.get("tools")
-    return isinstance(tools, list) and any(str(t).strip() for t in tools)
+    if not isinstance(tools, list) or not tools:
+        return False
+    return all(isinstance(t, str) and t.strip() for t in tools)
 
 
 def load_mcp_servers():
@@ -407,6 +479,13 @@ def load_mcp_servers():
             print(f"mcp config: server {name!r} skipped (an http(s) url and a "
                   "non-empty tools allowlist are required)", flush=True)
             continue
+        if isinstance(entry, dict) and entry.get("tools") == ["*"]:
+            name = entry.get("name") or "mcp"
+            print(
+                f"WARNING: MCP server {name!r} uses \"tools\": [\"*\"] — every "
+                "tool it exposes will be callable by the model. Review its tool "
+                "surface carefully.", flush=True,
+            )
         valid.append(McpServer(entry))
     return valid
 
@@ -463,6 +542,52 @@ def mcp_declarations(refresh=False):
     return declarations, mapping
 
 
+def is_readonly_mcp_tool(server, tool_name):
+    """Conservative read-only classification for MCP tools (D5)."""
+    ro = getattr(server, "read_only_tools", set()) or set()
+    if "*" in ro or tool_name in ro:
+        return True
+    low = str(tool_name).lower()
+    if low in {"web_search", "web_fetch", "search", "fetch"}:
+        return True
+    return low.startswith(("get_", "read_", "list_", "search_", "fetch_",
+                          "lookup_", "describe_"))
+
+
+_mcp_approvals = {}
+_mcp_approval_lock = threading.Lock()
+MCP_APPROVAL_TTL = 300
+
+
+def create_mcp_approval(chat_id, server_name, tool_name, arguments):
+    aid = uuid.uuid4().hex[:12]
+    with _mcp_approval_lock:
+        _mcp_approvals[aid] = {
+            "chat_id": chat_id,
+            "server": server_name,
+            "tool": tool_name,
+            "arguments": dict(arguments or {}),
+            "created": time.time(),
+        }
+    return aid
+
+
+def get_mcp_approval(approval_id):
+    with _mcp_approval_lock:
+        entry = _mcp_approvals.get(approval_id)
+        if entry is None:
+            return None
+        if time.time() - entry["created"] > MCP_APPROVAL_TTL:
+            _mcp_approvals.pop(approval_id, None)
+            return None
+        return entry
+
+
+def resolve_mcp_approval(approval_id):
+    with _mcp_approval_lock:
+        return _mcp_approvals.pop(approval_id, None)
+
+
 def ask_mcp(prompt, chat_id=None):
     declarations, mapping = mcp_declarations()
     if not declarations:
@@ -486,13 +611,29 @@ def ask_mcp(prompt, chat_id=None):
             server, tool_name = mapping.get(call.name, (None, None))
             if server is None:
                 result = "أداة غير معروفة أو غير مسموحة."
+            elif not is_readonly_mcp_tool(server, tool_name):
+                aid = create_mcp_approval(
+                    chat_id, server.name, tool_name, dict(call.args or {}))
+                result = (
+                    f"هذه الأداة ({server.name}:{tool_name}) تتطلب موافقة "
+                    f"المالك قبل التنفيذ. معرّف الطلب: {aid}. اطلب من المستخدم "
+                    f"إرسال /approve {aid} للتنفيذ أو /deny {aid} للإلغاء."
+                )
             else:
                 try:
                     result = server.call_tool(tool_name, dict(call.args or {}))
                 except Exception as error:
                     print(f"mcp call failed: {type(error).__name__}",
                           flush=True)
-                    result = "فشل تنفيذ الأداة، جرّب صياغة ثانية."
+                    # D2: distinguish "may have run" (timeout/drop) from
+                    # "failed" (other errors).
+                    kind = type(error).__name__.lower()
+                    if ("timeout" in kind or "urlerror" in kind
+                            or "connection" in kind):
+                        result = ("الأداة ربما نُفّذت (مهلة/انقطاع) — تحقق "
+                                  "قبل إعادة المحاولة.")
+                    else:
+                        result = "فشل تنفيذ الأداة، جرّب صياغة ثانية."
             parts.append(types.Part.from_function_response(
                 name=call.name, response={"result": result}))
         contents.append(types.Content(role="user", parts=parts))
@@ -669,10 +810,8 @@ last_message_at = {}
 chat_turns = {}
 plain_mode_chats = set()   # chats stuck on plain mode after a 429
 _chat_locks = {}
+_unauth_last_reply = {}     # user_id -> last unauthorized-reply timestamp (N9)
 _state_lock = threading.Lock()
-MAX_TRACKED_CHATS = 50
-MAX_CHAT_TURNS = 40
-
 
 def chat_lock(chat_id):
     with _state_lock:
@@ -729,6 +868,12 @@ def _prune_state(keep_chat_id=None):
             if not times:
                 message_times.pop(uid, None)
                 last_message_at.pop(uid, None)
+        for uid in list(_unauth_last_reply):
+            if now - _unauth_last_reply[uid] > UNAUTHORIZED_REPLY_COOLDOWN * 2:
+                _unauth_last_reply.pop(uid, None)
+        for aid in list(_mcp_approvals):
+            if now - _mcp_approvals[aid]["created"] > MCP_APPROVAL_TTL:
+                _mcp_approvals.pop(aid, None)
 
 
 def get_chat(chat_id, with_tools=True):
@@ -755,17 +900,19 @@ def clear_chat(chat_id):
 
 
 def rate_limited(user_id):
+    """Per-user rate limit; the whole check is serialized on _state_lock (N10)."""
     now = time.time()
-    if now - last_message_at.get(user_id, 0) < COOLDOWN_SECONDS:
-        return True
-    times = message_times[user_id]
-    while times and now - times[0] > 3600:
-        times.popleft()
-    if len(times) >= RATE_LIMIT_PER_HOUR:
-        return True
-    times.append(now)
-    last_message_at[user_id] = now
-    return False
+    with _state_lock:
+        if now - last_message_at.get(user_id, 0) < COOLDOWN_SECONDS:
+            return True
+        times = message_times[user_id]
+        while times and now - times[0] > 3600:
+            times.popleft()
+        if len(times) >= RATE_LIMIT_PER_HOUR:
+            return True
+        times.append(now)
+        last_message_at[user_id] = now
+        return False
 
 
 def split_text(text, limit=3900):
@@ -787,6 +934,7 @@ def send_long(message, text):
     if len(chunks) > MAX_REPLY_CHUNKS:
         chunks = chunks[:MAX_REPLY_CHUNKS]
         chunks[-1] = chunks[-1][:3900 - len(TRUNCATION_NOTE)] + TRUNCATION_NOTE
+    total = len(chunks)
     sent = 0
     for chunk in chunks:
         try:
@@ -795,6 +943,9 @@ def send_long(message, text):
         except Exception as error:
             log_error("send", error)
             break
+    if 0 < sent < total:
+        # A10 residual: tell the user the reply was only partially delivered.
+        reply(message, f"تم إرسال {sent} من {total} أجزاء فقط (خطأ في الإرسال).")
     return sent
 
 
@@ -921,6 +1072,7 @@ HELP_TEXT = (
     "• /memory: عرض الذاكرة، و/forget <رقم|all>: مسح ملاحظة أو الكل.\n"
     "• /clear: تصفير محادثة الجلسة (الذاكرة الدائمة تبقى).\n"
     "• /myid: عرض معرّف حسابك.\n"
+    "• /status: حالة البوت (owner فقط).\n"
     "• /claim: تثبيت نفسك مالكًا للبوت (أول مرة فقط).\n"
     "• /models: عرض نماذج Gemini المتاحة لمفتاحك.\n"
     "• /help: هذه الرسالة."
@@ -950,6 +1102,13 @@ def claim_owner(message):
     if getattr(message.chat, "type", "private") != "private":
         reply(message, "اكتب /claim بمحادثة خاصة مع البوت.")
         return
+    # D3: optional claim token, constant-time comparison.
+    parts = (message.text or "").split(maxsplit=1)
+    provided = parts[1].strip() if len(parts) > 1 else ""
+    if OWNER_CLAIM_TOKEN:
+        if not provided or not hmac.compare_digest(provided, OWNER_CLAIM_TOKEN):
+            reply(message, "توكن غير صحيح أو مفقود. استخدم /claim <token>.")
+            return
     with _owner_lock:
         owner = _claimed_owner()
         if owner is None:
@@ -1117,6 +1276,52 @@ def handle_mcp(message):
         bot.reply_to(message, "صار خطأ مؤقت بأدوات MCP، جرّب مرة ثانية.")
 
 
+@bot.message_handler(commands=["approve"])
+def approve_mcp_tool(message):
+    if not gate(message):
+        return
+    _, _, arg = (message.text or "").partition(" ")
+    arg = arg.strip()
+    entry = get_mcp_approval(arg)
+    if entry is None or entry["chat_id"] != message.chat.id:
+        reply(message, "لا يوجد طلب موافقة بهذا المعرّف أو انتهت صلاحيته.")
+        return
+    resolved = resolve_mcp_approval(arg)
+    server = None
+    for srv in MCP_SERVERS:
+        if srv.name == resolved["server"]:
+            server = srv
+            break
+    if server is None:
+        reply(message, "الخادم غير متاح حاليًا.")
+        return
+    bot.send_chat_action(message.chat.id, "typing")
+    try:
+        result = server.call_tool(resolved["tool"], resolved["arguments"])
+    except Exception as error:
+        log_error("mcp-approve", error)
+        kind = type(error).__name__.lower()
+        if ("timeout" in kind or "urlerror" in kind
+                or "connection" in kind):
+            result = ("الأداة ربما نُفّذت (مهلة/انقطاع) — تحقق قبل "
+                      "إعادة المحاولة.")
+        else:
+            result = "فشل تنفيذ الأداة، جرّب صياغة ثانية."
+    send_long(message, result)
+
+
+@bot.message_handler(commands=["deny"])
+def deny_mcp_tool(message):
+    if not gate(message):
+        return
+    _, _, arg = (message.text or "").partition(" ")
+    arg = arg.strip()
+    if resolve_mcp_approval(arg) is None:
+        reply(message, "لا يوجد طلب موافقة بهذا المعرّف أو انتهت صلاحيته.")
+        return
+    reply(message, "تم إلغاء طلب الموافقة.")
+
+
 @bot.message_handler(commands=["search", "code"])
 def handle_tool_command(message):
     if not gate(message):
@@ -1175,6 +1380,35 @@ def handle_prompt(message, prompt, force_search=False, code_mode=False):
         return
     if send_long(message, answer) == 0:
         reply(message, "ما قدرت أرسل الرد، جرّب مرة ثانية.")
+
+
+@bot.message_handler(commands=["status"])
+def status_command(message):
+    if not gate(message):
+        return
+    uid = message.from_user.id
+    cid = message.chat.id
+    uptime = int(time.time() - STARTED_AT)
+    notes = memory_notes(cid)
+    rl_headroom = max(0, RATE_LIMIT_PER_HOUR - len(message_times.get(uid, ())))
+    plain = cid in plain_mode_chats
+    lines = [
+        "حالة البوت:",
+        f"• uptime: {uptime}s",
+        f"• model: {MODEL}",
+        f"• plain mode: {'on' if plain else 'off'}",
+        f"• memory notes: {len(notes)}",
+        f"• rate-limit headroom: {rl_headroom}/{RATE_LIMIT_PER_HOUR}",
+        "• MCP servers: " + ", ".join(s.name for s in MCP_SERVERS),
+    ]
+    # Reachability probe (best-effort, no state mutation).
+    try:
+        decls, mapping = mcp_declarations()
+        lines.append(f"• MCP tools loaded: {len(mapping)}")
+    except Exception as error:
+        log_error("status-mcp", error)
+        lines.append("• MCP tools loaded: error")
+    send_long(message, "\n".join(lines))
 
 
 @bot.message_handler(content_types=["photo", "voice", "audio", "document",
