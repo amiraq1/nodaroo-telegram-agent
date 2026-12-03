@@ -1,0 +1,2 @@
+# Test-only dependencies (the runtime needs requirements.txt).
+pytest>=8

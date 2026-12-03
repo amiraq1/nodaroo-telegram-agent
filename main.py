@@ -33,32 +33,64 @@ RATE_LIMIT_PER_HOUR = 30
 COOLDOWN_SECONDS = 2
 
 
+def _read_bot_py_values():
+    """Parse constant assignments from an optional bot.py (never executed)."""
+    path = Path(__file__).with_name("bot.py")
+    try:
+        source = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as error:
+        raise RuntimeError(f"Cannot read {path.name}: {error.strerror}") from None
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        raise RuntimeError(f"{path.name} is not valid Python") from None
+    values = {}
+    for node in tree.body:
+        targets, value = [], None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        if isinstance(value, ast.Constant):
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id in (
+                    "TELEGRAM_TOKEN", "GEMINI_API_KEY", "ALLOWED_USER_IDS",
+                ):
+                    values[target.id] = str(value.value).strip()
+    return values
+
+
+def parse_allowed_user_ids(raw):
+    """Parse ALLOWED_USER_IDS; a non-empty but unparseable value is fatal."""
+    if not raw.strip():
+        return set()
+    allowed = {int(x) for x in re.split(r"[,\s]+", raw) if x.isdigit()}
+    if not allowed:
+        raise RuntimeError(
+            "ALLOWED_USER_IDS is set but contains no numeric Telegram user "
+            "IDs (use comma/space separated numbers)"
+        )
+    return allowed
+
+
 def load_secrets():
     token = os.environ.get("TELEGRAM_TOKEN", "").strip()
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     allowed_raw = os.environ.get("ALLOWED_USER_IDS", "").strip()
     if not (token and api_key and allowed_raw):
-        source = Path(__file__).with_name("bot.py").read_text(encoding="utf-8")
-        values = {}
-        for node in ast.parse(source).body:
-            targets, value = [], None
-            if isinstance(node, ast.Assign):
-                targets, value = node.targets, node.value
-            elif isinstance(node, ast.AnnAssign):
-                targets, value = [node.target], node.value
-            if isinstance(value, ast.Constant):
-                for target in targets:
-                    if isinstance(target, ast.Name) and target.id in (
-                        "TELEGRAM_TOKEN", "GEMINI_API_KEY", "ALLOWED_USER_IDS",
-                    ):
-                        values[target.id] = str(value.value).strip()
+        # bot.py is optional: env-only deployments must not need it.
+        values = _read_bot_py_values()
         token = token or values.get("TELEGRAM_TOKEN", "")
         api_key = api_key or values.get("GEMINI_API_KEY", "")
         allowed_raw = allowed_raw or values.get("ALLOWED_USER_IDS", "")
     if not token or not api_key:
-        raise RuntimeError("Missing TELEGRAM_TOKEN or GEMINI_API_KEY")
-    allowed = {int(x) for x in re.split(r"[,\s]+", allowed_raw) if x.isdigit()}
-    return token, api_key, allowed
+        raise RuntimeError(
+            "Missing TELEGRAM_TOKEN or GEMINI_API_KEY "
+            "(set the environment variables or bot.py)"
+        )
+    return token, api_key, parse_allowed_user_ids(allowed_raw)
 
 
 TELEGRAM_TOKEN, GEMINI_API_KEY, ALLOWED_USER_IDS = load_secrets()
