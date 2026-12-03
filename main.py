@@ -19,6 +19,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import defaultdict, deque
 from pathlib import Path
@@ -274,10 +275,17 @@ MCP_MAX_RESULT_CHARS = 12000
 MCP_MAX_ROUNDS = 4
 
 
+MCP_ALLOWED_SCHEMES = {"http", "https"}
+
+
 class McpServer:
     def __init__(self, config):
         self.name = str(config.get("name") or "mcp")
-        self.url = str(config["url"])
+        self.url = str(config["url"]).strip()
+        parts = urllib.parse.urlsplit(self.url)
+        if parts.scheme.lower() not in MCP_ALLOWED_SCHEMES or not parts.hostname:
+            raise ValueError(
+                f"MCP {self.name}: url must be http(s) with a host")
         self.allowed = [str(t) for t in config.get("tools") or []]
         self.auth_env = str(config.get("auth_env") or "")
         self.session_id = None
@@ -351,8 +359,13 @@ class McpServer:
             try:
                 result = self._call("tools/call",
                                     {"name": name, "arguments": arguments})
-            except (urllib.error.URLError, ConnectionError, TimeoutError):
-                self.connect()  # session may have expired; retry once
+            except urllib.error.HTTPError as error:
+                # 400/404 means the session is gone, so the call was not
+                # executed and re-sending it is safe. A timeout or dropped
+                # connection may have executed it already: never retry.
+                if error.code not in (400, 404):
+                    raise
+                self.connect()
                 result = self._call("tools/call",
                                     {"name": name, "arguments": arguments})
         texts = [str(item.get("text", ""))
@@ -364,13 +377,35 @@ class McpServer:
         return text[:MCP_MAX_RESULT_CHARS] or "(نتيجة فارغة)"
 
 
+def _mcp_entry_valid(entry):
+    """http(s) URL with a host, plus an explicit non-empty tool allowlist."""
+    if not isinstance(entry, dict):
+        return False
+    url = entry.get("url")
+    if not isinstance(url, str):
+        return False
+    parts = urllib.parse.urlsplit(url.strip())
+    if parts.scheme.lower() not in MCP_ALLOWED_SCHEMES or not parts.hostname:
+        return False
+    tools = entry.get("tools")
+    return isinstance(tools, list) and any(str(t).strip() for t in tools)
+
+
 def load_mcp_servers():
     try:
         config = json.loads(MCP_CONFIG_FILE.read_text(encoding="utf-8"))
         servers = config.get("servers") or []
     except (OSError, ValueError):
         servers = MCP_DEFAULT_SERVERS
-    return [McpServer(s) for s in servers if isinstance(s, dict) and s.get("url")]
+    valid = []
+    for entry in servers:
+        if not _mcp_entry_valid(entry):
+            name = entry.get("name") if isinstance(entry, dict) else "?"
+            print(f"mcp config: server {name!r} skipped (an http(s) url and a "
+                  "non-empty tools allowlist are required)", flush=True)
+            continue
+        valid.append(McpServer(entry))
+    return valid
 
 
 MCP_SERVERS = load_mcp_servers()
