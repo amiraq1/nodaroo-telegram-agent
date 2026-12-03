@@ -1,0 +1,9 @@
+# Secrets and runtime state — never commit these
+bot.py
+.env
+memory.json
+memory.json.corrupt-*
+owner.json
+mcp.json
+__pycache__/
+*.pyc
