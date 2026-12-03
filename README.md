@@ -19,4 +19,11 @@ to Parallel's anonymous `web_search`/`web_fetch`.
 
 - `bot.py`, `memory.json`, `owner.json`, and `mcp.json` are git-ignored:
   secrets and runtime state never belong in the repo.
+- Env-only deployments do not need `bot.py`. `ALLOWED_USER_IDS` is optional,
+  but when it is set it must contain numeric Telegram ids: a malformed value
+  stops startup instead of falling back to `/claim`.
+- Each `mcp.json` server needs an `http(s)` URL and an explicit non-empty
+  `tools` allowlist; other entries are skipped and logged.
+- Tests are offline and need no credentials: `pip install -r
+  requirements-dev.txt && python -m pytest tests`.
 - Rollback on the original host: point the startup file back to `bot.py`.
