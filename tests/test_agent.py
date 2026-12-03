@@ -22,8 +22,9 @@ def test_skill_instructions_kept_after_failed_request(bot_mod):
     assert m.SKILLS["coding"]["instructions"] in first
 
 
-def test_429_switches_to_plain_and_stays_there(bot_mod):
+def test_429_switches_to_plain_and_stays_there(bot_mod, monkeypatch):
     m = bot_mod
+    monkeypatch.setattr(m, "_mcp_search_fallback", lambda prompt, cid: None)
     m.client.queue = [_Err("429 RESOURCE_EXHAUSTED"), make_response("بدون بحث")]
     answer = m.ask_agent(1, "ما الجديد؟")
     assert "بدون بحث" in answer and "الحصة" in answer

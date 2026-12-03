@@ -1009,6 +1009,22 @@ def format_response(response):
     return text + source_block
 
 
+def _mcp_search_fallback(prompt, chat_id):
+    """Answer via MCP search tools when Gemini search quota is exhausted.
+
+    Returns the reply text, or None when no MCP server is reachable so the
+    caller can fall back to a plain (searchless) answer.
+    """
+    try:
+        declarations, _mapping = mcp_declarations()
+        if not declarations:
+            return None
+        return ask_mcp(prompt, chat_id=chat_id)
+    except Exception as error:
+        log_error("mcp-fallback", error)
+        return None
+
+
 def ask_agent(chat_id, prompt, force_search=False):
     with chat_lock(chat_id):
         _prune_state(keep_chat_id=chat_id)
@@ -1018,6 +1034,16 @@ def ask_agent(chat_id, prompt, force_search=False):
         prompt, pending = apply_skills(chat_id, prompt,
                                        force_search=force_search)
         plain = chat_id in plain_mode_chats and not force_search
+        if plain and "http" in prompt:
+            # Search quota is exhausted but the user sent a link: try the
+            # MCP search/fetch tools before answering without the page.
+            fallback = _mcp_search_fallback(prompt, chat_id)
+            if fallback:
+                if pending:
+                    injected_skills.setdefault(chat_id, set()).update(pending)
+                chat_turns[chat_id] = chat_turns.get(chat_id, 0) + 1
+                return fallback + ("\n\n(ملاحظة: بحث Gemini متوقف بسبب "
+                                   "الحصة، فاستخدمت بحث MCP البديل.)")
         try:
             reply = format_response(
                 get_chat(chat_id, with_tools=not plain).send_message(prompt))
@@ -1032,10 +1058,17 @@ def ask_agent(chat_id, prompt, force_search=False):
             # The tools history cannot be reused by the plain chat: drop it so
             # the two histories can never silently diverge.
             user_chats.pop((chat_id, True), None)
-            reply = format_response(
-                get_chat(chat_id, with_tools=False).send_message(prompt))
-            reply += ("\n\n(ملاحظة: بحث الويب متوقف مؤقتًا بسبب الحصة وبدأت "
-                      "سياقًا جديدًا؛ اكتب /clear لإعادة المحاولة بالبحث.)")
+            fallback = _mcp_search_fallback(prompt, chat_id)
+            if fallback:
+                reply = fallback + ("\n\n(ملاحظة: بحث Gemini متوقف بسبب "
+                                    "الحصة، فاستخدمت بحث MCP البديل؛ "
+                                    "اكتب /clear لإعادة المحاولة بالبحث.)")
+            else:
+                reply = format_response(
+                    get_chat(chat_id, with_tools=False).send_message(prompt))
+                reply += ("\n\n(ملاحظة: بحث الويب متوقف مؤقتًا بسبب الحصة "
+                          "وبدأت سياقًا جديدًا؛ اكتب /clear لإعادة "
+                          "المحاولة بالبحث.)")
         if pending:
             injected_skills.setdefault(chat_id, set()).update(pending)
         chat_turns[chat_id] = chat_turns.get(chat_id, 0) + 1
