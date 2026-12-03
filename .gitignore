@@ -7,3 +7,6 @@ owner.json
 mcp.json
 __pycache__/
 *.pyc
+.venv/
+.venv-verify/
+.audit/
