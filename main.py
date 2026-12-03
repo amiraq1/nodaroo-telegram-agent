@@ -30,6 +30,9 @@ from google.genai import types
 
 MODEL = "gemini-3.5-flash-lite"
 MAX_INPUT_CHARS = 8000
+MAX_REPLY_CHARS = 12000
+MAX_REPLY_CHUNKS = 6
+TRUNCATION_NOTE = "\n\n…(اقتصرت الإجابة على الحد الأقصى للطول.)"
 RATE_LIMIT_PER_HOUR = 30
 COOLDOWN_SECONDS = 2
 
@@ -780,8 +783,12 @@ def split_text(text, limit=3900):
 
 def send_long(message, text):
     """Send text in chunks; return how many chunks were delivered."""
+    chunks = split_text(text)
+    if len(chunks) > MAX_REPLY_CHUNKS:
+        chunks = chunks[:MAX_REPLY_CHUNKS]
+        chunks[-1] = chunks[-1][:3900 - len(TRUNCATION_NOTE)] + TRUNCATION_NOTE
     sent = 0
-    for chunk in split_text(text):
+    for chunk in chunks:
         try:
             bot.reply_to(message, chunk)
             sent += 1
@@ -841,9 +848,14 @@ def format_response(response):
     if not text:
         text = "ما وصلني رد من النموذج، جرّب مرة ثانية."
     sources = extract_sources(response)
+    source_block = ""
     if sources:
-        text += "\n\nالمصادر:\n" + "\n".join("- " + url for url in sources)
-    return text
+        source_block = "\n\nالمصادر:\n" + "\n".join("- " + url for url in sources)
+    budget = MAX_REPLY_CHARS - len(source_block)
+    if len(text) > budget:
+        keep = max(0, budget - len(TRUNCATION_NOTE))
+        text = text[:keep].rstrip() + TRUNCATION_NOTE
+    return text + source_block
 
 
 def ask_agent(chat_id, prompt, force_search=False):
@@ -866,10 +878,13 @@ def ask_agent(chat_id, prompt, force_search=False):
             # to plain mode stickily so context stays in one history.
             log_error("agent-tools-quota, switching to plain", error)
             plain_mode_chats.add(chat_id)
+            # The tools history cannot be reused by the plain chat: drop it so
+            # the two histories can never silently diverge.
+            user_chats.pop((chat_id, True), None)
             reply = format_response(
                 get_chat(chat_id, with_tools=False).send_message(prompt))
-            reply += ("\n\n(ملاحظة: بحث الويب متوقف مؤقتًا بسبب الحصة؛ "
-                      "اكتب /clear لإعادة المحاولة بالبحث.)")
+            reply += ("\n\n(ملاحظة: بحث الويب متوقف مؤقتًا بسبب الحصة وبدأت "
+                      "سياقًا جديدًا؛ اكتب /clear لإعادة المحاولة بالبحث.)")
         if pending:
             injected_skills.setdefault(chat_id, set()).update(pending)
         chat_turns[chat_id] = chat_turns.get(chat_id, 0) + 1
