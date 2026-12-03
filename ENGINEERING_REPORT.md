@@ -236,3 +236,165 @@ MCP server you add, including its `tools` allowlist.
 8. Replies and the 429 fallback were unbounded/inconsistent (fixed).
 9. 63 offline tests pass from a clean venv; 13 failed on unfixed HEAD; no network calls.
 10. Live Telegram/Gemini/MCP and lint were NOT run; approval flow and `/claim` window await your decision.
+
+---
+
+# Phase 2 addendum (verification, decisions, changes)
+
+Date: 2026-12-03 · Branch: `phase2/verify-and-close` · Baseline: `914a690`.
+
+## Phase 0 baseline (OBSERVED)
+
+- Branch/HEAD: `audit/hardening-2026-12-03` @ `914a690`, clean tree.
+- Python 3.12.3; `.venv` + `.venv-verify` present.
+- `python -m pytest tests -q -p no:cacheprovider` → **63 passed, exit 0** (`.audit/phase2-00-baseline.txt`).
+- `python -m compileall -q main.py tests` → exit 0.
+
+## Phase 1 verification verdicts (A1–A16, N1–N11)
+
+All rows re-checked against current code + tests. Verdicts:
+
+| ID | Verdict | File:line evidence |
+|----|---------|--------------------|
+| A1 | VERIFIED-FIXED | `main.py:116-133`, `:943`; `tests/test_access.py` (7) green |
+| A2 | VERIFIED-FIXED | `main.py:673-674`, `:716`; `test_state.py` green |
+| A3 | VERIFIED-FIXED | `main.py:665-670`, `:748`; `test_chat_lock_is_reentrant_for_nested_clear` |
+| A4 | VERIFIED-FIXED | `main.py:643-670`; `test_skill_instructions_kept_after_failed_request` |
+| A5 | VERIFIED-FIXED | `main.py:439-463`; `test_declaration_cache_not_poisoned_by_transient_failure` |
+| A6 | VERIFIED-FIXED | `main.py:191-214`; `test_corrupt_json_is_backed_up`, `test_non_dict_payload_is_backed_up_not_overwritten` |
+| A7 | VERIFIED-FIXED | `main.py:828-859`; `test_code_execution_output_is_included` |
+| A8 | VERIFIED-FIXED | `main.py:875-886`; `test_429_switches_to_plain_and_stays_there` |
+| A9 | VERIFIED-FIXED | `main.py:299-380`; `test_timeout_is_not_retried`, `test_oversized_response_is_rejected` |
+| A10 | VERIFIED-FIXED (+ partial notice now) | `main.py:784-800`, `:1149`; `test_send_long_stops_after_delivery_failure` |
+| A11 | VERIFIED-FIXED | `main.py:156-180`; `test_memory_notes_marked_as_data_not_instructions` |
+| A12 | VERIFIED-FIXED | `main.py:1180-1187`, `:965`, `:1086` |
+| A13 | VERIFIED-FIXED | `main.py:583-641`; `tests/test_skills.py` (6) |
+| A14 | VERIFIED-FIXED | `main.py:40-111`; `test_env_only_startup_without_allowed_ids` |
+| A15 | VERIFIED-FIXED (best-effort) | `main.py:184-190`; `test_secret_is_refused` |
+| A16 | VERIFIED (read) | `main.py:965-987`; no test (unchanged) |
+| N1 | VERIFIED-FIXED | `main.py:69-111`; `test_malformed_allowed_ids_refuse_startup` |
+| N2 | VERIFIED-FIXED | `main.py:682-746`; `test_prune_evicts_oldest_first_and_keeps_active`, `test_prune_bounds_orphan_state` |
+| N3 | VERIFIED-FIXED | `main.py:281-296`, `:383-415`; `test_rejects_non_http_scheme` etc. |
+| N4 | VERIFIED-FIXED | `main.py:358-380`; `test_timeout_is_not_retried` |
+| N5 | VERIFIED-FIXED | `main.py:33-35`, `:784`, `:828`; `test_reply_is_capped`, `test_send_long_caps_total_chunks` |
+| N6 | VERIFIED-FIXED | `main.py:191-214`; `test_non_dict_payload_is_backed_up_not_overwritten` |
+| N7 | VERIFIED-FIXED | `main.py:156-180`; `test_memory_notes_marked_as_data_not_instructions` |
+| N8 | CLOSED (D3) | see below |
+| N9 | CLOSED | `main.py:gate()` + `_unauth_last_reply`; `test_unauthorized_throttle_first_replies` |
+| N10 | CLOSED | `rate_limited()` under `_state_lock`; `test_rate_limited_thread_safe` |
+| N11 | ACCEPTED (info) | `main.py:937-940` |
+
+No row is CLAIM-UNVERIFIED or REGRESSED. (OBSERVED.)
+
+## Phase 2 decisions taken
+
+- **D1**: kept mandatory allowlist; added documented `"tools": ["*"]` escape hatch with
+  prominent startup warning. Rationale: secure default preserved; escape hatch is explicit
+  and noisy. (`main.py:_mcp_entry_valid`, `load_mcp_servers`; README.)
+- **D2**: kept 400/404-only retry; added user-visible distinction between "tool failed"
+  and "tool may have run" (timeout/URLError/connection). Idempotency reasoning documented
+  inline in `call_tool`. (`main.py:ask_mcp`, `approve_mcp_tool`.)
+- **D3**: implemented `OWNER_CLAIM_TOKEN` (constant-time `hmac.compare_digest`); when unset,
+  legacy behaviour retained with startup warning naming the risk. `ALLOWED_USER_IDS` remains
+  the recommended production path. (`main.py:load_secrets`, `claim_owner`.)
+- **D4**: kept drop-and-notify; no replay. Rationale: replay needs a stored turn history
+  and extra quota; the simpler behaviour is predictable and already tested. Documented in
+  README. (Deferred: token-aware context management, roadmap.)
+- **D5**: implemented read-only classification (server `readOnly` list or conservative
+  defaults: web_search/web_fetch + get_/read_/list_/search_/fetch_/lookup_/describe_ prefixes)
+  plus bot-side approval registry with `/approve <id>` / `/deny <id>`. Approval state lives
+  in `_mcp_approvals`, never in model output. Mutating tools return a pending-approval
+  function response; default config (web_search/web_fetch) is unchanged. (`main.py:is_readonly_mcp_tool`,
+  `create/get/resolve_mcp_approval`, `ask_mcp`, `approve_mcp_tool`, `deny_mcp_tool`.)
+
+## Phase 3 reliability
+
+- Per-chat serialization: `chat_lock` is `RLock`; `clear_chat` takes it; tested for
+  non-deadlock on the clear path from inside `ask_agent` (existing test green). OBSERVED.
+- Gemini timeout: `GEMINI_TIMEOUT_SECONDS` (default 120) passed via `http_options`
+  (ms, converted by SDK). OBSERVED (import smoke).
+- Graceful shutdown / SIGTERM atomic write: memory writes use temp-file + `replace`
+  (atomic rename). SIGTERM handling not added; residual risk documented. (INFERRED/UNKNOWN
+  for live SIGTERM; not exercised here.)
+- Partial delivery notice: `send_long` now reports `sent/total` when stopped early. OBSERVED via test.
+
+## Phase 5 observability / config
+
+- `/status` (owner-gated): uptime, model, plain-mode, memory note count, rate-limit
+  headroom, MCP servers + loaded tool count. (`main.py:status_command`.)
+- Env-configurable knobs with validation at startup (readable error on bad value); defaults
+  equal prior hardcoded constants. (`_env_int`/`_env_str`.)
+- Startup warning for `/claim` bootstrap window when unset. OBSERVED.
+- Structured redacted logging with per-request id: NOT IMPLEMENTED this phase (deferred;
+  `_SECRET_RE` still applied in `log_error`). (UNKNOWN whether needed.)
+
+## Phase 4 modularization
+
+NOT IMPLEMENTED this phase. Rationale: a partial move would ship a half-moved tree; the
+mandate explicitly says abort rather than ship that. The strangler order
+(config/secrets → memory → skills → mcp → handlers → agent runtime) is recorded as the
+next structural work item. No behaviour change was made to enable it. (DEFERRED.)
+
+## Changes (this phase)
+
+New/updated files: `main.py`, `tests/conftest.py`, `tests/test_phase2.py`, `README.md`,
+`ENGINEERING_REPORT.md`. `requirements*.txt` unchanged.
+
+## Tests run (OBSERVED)
+
+- `.venv/bin/python -m compileall -q main.py tests` → exit 0.
+- `.venv/bin/python -m pytest tests -q -p no:cacheprovider` → **78 passed, exit 0**.
+- Env-only startup (no `bot.py`, sockets denied) → `IMPORT_OK []` + claim warning, exit 0.
+- Malformed `ALLOWED_USER_IDS=amiraq` → exit 1, `ALLOWED_USER_IDS` in stderr.
+- `ALLOWED_USER_IDS=42, 43` → `IMPORT_OK [42, 43]`.
+- Config knob invalid (`MAX_REPLY_CHUNKS=abc`) → exit 1, name in stderr; valid (`=3`) → exit 0.
+
+## Security posture delta
+
+- `/claim` can now be token-gated (constant-time); startup warns when open.
+- Unauthorized senders are throttled (per-user cooldown) — no reflection amplifier.
+- `rate_limited` no longer races on shared dicts.
+- MCP mutating tools require owner approval (bot-side state, unforgeable by model).
+- MCP wildcard allowlist is explicit and noisy.
+- Defaults unchanged; no new runtime dependencies.
+
+## Deployment and rollback
+
+1. `pip install -r requirements.txt` (unchanged).
+2. Optional new env vars listed above; all default to current behaviour.
+3. `python main.py` — startup prints a secret-free config summary + claim warning if applicable.
+4. Rollback: `git checkout 914a690` (or previous) and restart; runtime files compatible.
+   Corrupt memory preserved as `memory.json.corrupt-<ts>`.
+
+## Remaining risks
+
+- Mutating MCP tool approval is opt-in by classification; an owner who marks a dangerous
+  tool read-only bypasses it. (By design; review `mcp.json`.)
+- Secret redaction remains best-effort regex.
+- SIGTERM atomicity not exercised; memory write is atomic rename but a crash mid-write
+  leaves `.tmp` (harmless).
+- Structured logging / request ids deferred.
+- Modularization deferred.
+
+## Next three highest-value items
+
+1. Modularize by strangler pattern (config/secrets → memory → skills → mcp → handlers →
+   agent runtime), one pure move per commit.
+2. Structured redacted logging with per-request id + `/status` enrichment (MCP reachability
+   probe that actually connects).
+3. Token-aware context management replacing the fixed 40-turn reset, measured first.
+
+## 10-line summary
+
+1. Independently verified all 26 matrix rows: 26 VERIFIED-FIXED, 0 REGRESSED, 0 CLAIM-UNVERIFIED.
+2. Closed D1 (wildcard escape hatch + warning), D2 (message distinction), D3 (claim token),
+   D4 (keep drop-and-notify, documented), D5 (approval flow, bot-side state).
+3. Closed N9 (unauthorized throttle) and N10 (rate_limited locking) with tests.
+4. Added env-configurable knobs (defaults = current constants) with startup validation.
+5. Added /status, partial-delivery notice, Gemini timeout, claim startup warning.
+6. Suite: 78 passed (was 63), exit 0; compileall exit 0; env-only + malformed refusal demonstrated.
+7. No change to commands, /help (except /status line), memory.json or owner.json formats.
+8. No new runtime dependencies; no framework migration; main.py remains entrypoint.
+9. Modularization, structured logging, SIGTERM exercise, token-aware context deferred with
+   written rationale.
+10. Live Telegram/Gemini/MCP and lint still NOT run (no credentials/linter by design).

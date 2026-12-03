@@ -24,6 +24,22 @@ to Parallel's anonymous `web_search`/`web_fetch`.
   stops startup instead of falling back to `/claim`.
 - Each `mcp.json` server needs an `http(s)` URL and an explicit non-empty
   `tools` allowlist; other entries are skipped and logged.
+- `"tools": ["*"]` is an explicit escape hatch that exposes every tool the
+  server offers to the model; it logs a prominent startup warning. Prefer an
+  explicit list. Mutating tools additionally require owner approval unless
+  marked read-only (`"readOnly": ["tool_name"]` or a conservative default
+  list: web_search, web_fetch, get_*/read_*/list_*/search_*/fetch_*).
+- `/claim` bootstrap: set `OWNER_CLAIM_TOKEN` to require `/claim <token>`
+  (constant-time compare). When unset, the first private-chat sender to send
+  `/claim` becomes owner and a startup warning is logged. Production should
+  set `ALLOWED_USER_IDS` instead.
+- 429 fallback drops the tools history and restarts context in plain mode
+  (by design); earlier turns of that session are lost.
+- Env knobs (defaults = current behaviour): `MODEL`, `MAX_INPUT_CHARS`,
+  `MAX_REPLY_CHARS`, `MAX_REPLY_CHUNKS`, `RATE_LIMIT_PER_HOUR`,
+  `COOLDOWN_SECONDS`, `MCP_TIMEOUT`, `MCP_MAX_RESULT_CHARS`,
+  `MCP_MAX_ROUNDS`, `MAX_TRACKED_CHATS`, `MAX_CHAT_TURNS`,
+  `GEMINI_TIMEOUT_SECONDS`, `UNAUTHORIZED_REPLY_COOLDOWN`.
 - Tests are offline and need no credentials: `pip install -r
   requirements-dev.txt && python -m pytest tests`.
 - Rollback on the original host: point the startup file back to `bot.py`.
