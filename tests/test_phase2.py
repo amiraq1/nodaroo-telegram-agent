@@ -2,27 +2,26 @@
 MCP wildcard/approval, partial delivery, config knobs, /status."""
 import json
 import threading
-import time
-
-import pytest
 
 from conftest import make_message
 
 
-def _claim_mode(m, monkeypatch, token=""):
+def _claim_mode(m, monkeypatch, token="", bootstrap=False):
     monkeypatch.setattr(m, "ALLOWED_USER_IDS", set())
     monkeypatch.setattr(m, "OWNER_CLAIM_TOKEN", token)
+    monkeypatch.setattr(m, "ALLOW_OWNER_CLAIM_BOOTSTRAP", bootstrap)
     try:
         m.OWNER_FILE.unlink()
     except FileNotFoundError:
         pass
 
 
-def test_claim_token_absent_keeps_legacy(bot_mod):
+def test_claim_token_absent_keeps_legacy(bot_mod, monkeypatch):
     m = bot_mod
-    _claim_mode(m, __import__("pytest").MonkeyPatch() if False else None) if False else None
-    # use monkeypatch via fixture param not available here; do inline
-    pass
+    _claim_mode(m, monkeypatch, token="", bootstrap=True)
+    m.claim_owner(make_message("/claim", user_id=7, chat_id=7))
+    assert m._claimed_owner() == 7
+    assert m.is_authorized(make_message("hi", user_id=7, chat_id=7)) is True
 
 
 def test_claim_token_required_rejects_wrong(bot_mod, monkeypatch):
@@ -46,7 +45,7 @@ def test_claim_token_required_accepts_correct(bot_mod, monkeypatch):
 
 def test_claim_token_absent_first_claim_wins(bot_mod, monkeypatch):
     m = bot_mod
-    _claim_mode(m, monkeypatch, token="")
+    _claim_mode(m, monkeypatch, token="", bootstrap=True)
     msg = make_message("/claim", user_id=7, chat_id=7)
     m.claim_owner(msg)
     assert m._claimed_owner() == 7
@@ -54,7 +53,7 @@ def test_claim_token_absent_first_claim_wins(bot_mod, monkeypatch):
 
 def test_claim_race_produces_one_owner(bot_mod, monkeypatch):
     m = bot_mod
-    _claim_mode(m, monkeypatch, token="")
+    _claim_mode(m, monkeypatch, token="", bootstrap=True)
     results = []
     barrier = threading.Barrier(2)
 
@@ -66,8 +65,10 @@ def test_claim_race_produces_one_owner(bot_mod, monkeypatch):
 
     t1 = threading.Thread(target=worker, args=(10,))
     t2 = threading.Thread(target=worker, args=(11,))
-    t1.start(); t2.start()
-    t1.join(); t2.join()
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
     owners = {m._claimed_owner()}
     assert len(owners) == 1
 
@@ -76,6 +77,7 @@ def test_unauthorized_throttle_first_replies(bot_mod, monkeypatch):
     m = bot_mod
     monkeypatch.setattr(m, "ALLOWED_USER_IDS", set())
     monkeypatch.setattr(m, "OWNER_CLAIM_TOKEN", "")
+    monkeypatch.setattr(m, "ALLOW_OWNER_CLAIM_BOOTSTRAP", True)
     try:
         m.OWNER_FILE.unlink()
     except FileNotFoundError:
@@ -163,7 +165,7 @@ def test_mcp_approval_flow_required(bot_mod, monkeypatch):
     # fallback: append a plain response
     from conftest import make_response
     m.client.queue.append(make_response("approved-flow-done"))
-    out = m.ask_mcp("do it", chat_id=99)
+    m.ask_mcp("do it", chat_id=99)
     assert len(m._mcp_approvals) >= 1
 
 

@@ -197,16 +197,21 @@ def bot_mod(_main_module, tmp_path, monkeypatch):
     monkeypatch.setattr(m, "OWNER_FILE", tmp_path / "owner.json")
     monkeypatch.setattr(m, "MCP_CONFIG_FILE", tmp_path / "mcp.json")
     monkeypatch.setattr(m, "ALLOWED_USER_IDS", {42})
+    monkeypatch.setattr(m, "ALLOW_OWNER_CLAIM_BOOTSTRAP", False)
+    monkeypatch.setattr(m, "MCP_ALLOW_PRIVATE_URLS", False)
 
     m.user_chats.clear()
     m.message_times.clear()
     m.last_message_at.clear()
     m.chat_turns.clear()
+    m.chat_last_active.clear()
+    m._activity_seq = 0
     m.plain_mode_chats.clear()
     m._chat_locks.clear()
     m.forced_skill.clear()
     m.injected_skills.clear()
     m._mcp_declarations = None
+    m._mcp_declarations_at = 0.0
     m._unauth_last_reply.clear()
     m._mcp_approvals.clear()
 
@@ -231,9 +236,15 @@ def run_startup(tmp_path, env_extra, bot_py=None, py_file="main.py"):
     work = tmp_path / "startup"
     work.mkdir()
     shutil.copy2(ROOT / py_file, work / py_file)
+    pkg = ROOT / "nodaroo"
+    if pkg.is_dir():
+        shutil.copytree(pkg, work / "nodaroo")
     if bot_py is not None:
         (work / "bot.py").write_text(bot_py, encoding="utf-8")
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     env.update(env_extra)
     return subprocess.run(
         [sys.executable, "-c",

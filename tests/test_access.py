@@ -33,6 +33,7 @@ def test_owner_reaches_model_once(bot_mod, monkeypatch):
 def test_unclaimed_bot_warns_instead_of_serving(bot_mod, monkeypatch):
     m = bot_mod
     monkeypatch.setattr(m, "ALLOWED_USER_IDS", set())
+    monkeypatch.setattr(m, "ALLOW_OWNER_CLAIM_BOOTSTRAP", True)
     m.handle_message(make_message("مرحبا", user_id=999))
     assert m.client.sends == []
     assert m.bot.calls and "claim" in m.bot.calls[0]
@@ -56,6 +57,7 @@ def test_claim_refused_when_allowlist_configured(bot_mod, monkeypatch):
 def test_simultaneous_claims_produce_exactly_one_owner(bot_mod, monkeypatch):
     m = bot_mod
     monkeypatch.setattr(m, "ALLOWED_USER_IDS", set())
+    monkeypatch.setattr(m, "ALLOW_OWNER_CLAIM_BOOTSTRAP", True)
     winners = []
 
     def claim(user_id):

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt ruff
+      - name: Compile check
+        run: python -m compileall -q main.py nodaroo tests
+      - name: Ruff lint & security check
+        run: ruff check --select E,F,W,B,UP,S main.py nodaroo tests
+      - name: Offline unit & integration tests
+        run: python -m pytest tests -q -p no:cacheprovider
+      - name: Diff whitespace check
+        run: git diff --check
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pip-audit
+        run: python -m pip install --upgrade pip pip-audit
+      - name: Audit runtime dependencies
+        run: pip-audit -r requirements.txt
+      - name: Audit dev dependencies
+        run: pip-audit -r requirements-dev.txt

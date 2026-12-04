@@ -86,7 +86,7 @@ def test_timeout_is_not_retried(bot_mod, monkeypatch):
     calls = []
     monkeypatch.setattr(m.urllib.request, "urlopen",
                         _fake_urlopen(calls=calls, exc=TimeoutError("slow")))
-    with pytest.raises(Exception):
+    with pytest.raises(TimeoutError):
         server.call_tool("t", {})
     assert len(calls) == 1
 
