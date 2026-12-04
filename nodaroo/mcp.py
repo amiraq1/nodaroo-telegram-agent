@@ -296,6 +296,85 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+def _consume_sse_json(
+    raw_text: str,
+    req_id: object,
+    current_message: dict | None,
+) -> tuple[dict | None, bool]:
+    """Parse one SSE JSON candidate; returns (updated_message, matched_req_id)."""
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return current_message, False
+    if not isinstance(parsed, dict):
+        return current_message, False
+    if req_id is not None and parsed.get("id") == req_id:
+        return parsed, True
+    if "result" in parsed or "error" in parsed or current_message is None:
+        return parsed, False
+    return current_message, False
+
+
+def _read_mcp_response(response, payload: dict, server_name: str) -> dict | None:
+    """Read JSON or streaming SSE MCP response within the 2 MB size cap."""
+    req_id = payload.get("id")
+    headers = getattr(response, "headers", None)
+    ctype = (headers.get("Content-Type") if headers else None) or ""
+    media_type = ctype.split(";", 1)[0].strip().lower()
+    if media_type == "text/event-stream" and callable(
+        getattr(response, "readline", None)
+    ):
+        total_bytes = 0
+        message: dict | None = None
+        data_lines: list[str] = []
+        while True:
+            chunk = response.readline(2_000_001 - total_bytes)
+            total_bytes += len(chunk)
+            if total_bytes > 2_000_000:
+                raise RuntimeError(f"MCP {server_name}: response too large")
+            if not chunk:
+                break
+            line = chunk.decode("utf-8", "replace").rstrip("\r\n")
+            if line.startswith("data:"):
+                single = line[5:].strip()
+                updated, matched = _consume_sse_json(single, req_id, message)
+                if matched:
+                    return updated
+                if updated is not message:
+                    message = updated
+                    data_lines.clear()
+                else:
+                    data_lines.append(line[5:].lstrip())
+            elif line == "" and data_lines:
+                updated, matched = _consume_sse_json(
+                    "\n".join(data_lines), req_id, message
+                )
+                data_lines.clear()
+                message = updated
+                if matched:
+                    return message
+        if data_lines:
+            updated, _ = _consume_sse_json("\n".join(data_lines), req_id, message)
+            message = updated
+        return message
+
+    raw = response.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise RuntimeError(f"MCP {server_name}: response too large")
+    body = raw.decode("utf-8", "replace")
+    if not body.strip():
+        return None
+    if body.lstrip().startswith("{"):
+        return json.loads(body)
+    message = None
+    for line in body.splitlines():
+        if line.startswith("data:"):
+            message, matched = _consume_sse_json(line[5:].strip(), req_id, message)
+            if matched:
+                return message
+    return message
+
+
 class McpServer:
     """Minimal Streamable HTTP MCP client with explicit tool allowlist."""
 
@@ -382,6 +461,7 @@ class McpServer:
         else:
             cm = urllib.request.urlopen(request, timeout=self.timeout)  # noqa: S310
         with cm as response:
+            final_url = None
             geturl = getattr(response, "geturl", None)
             if callable(geturl):
                 final_url = geturl()
@@ -391,31 +471,15 @@ class McpServer:
                         allow_private=self.allow_private,
                         resolve_dns=False,
                     )
+            same_origin = (
+                not final_url
+                or _origin_key(urllib.parse.urlsplit(final_url))
+                == _origin_key(urllib.parse.urlsplit(self.url))
+            )
             session = response.headers.get("Mcp-Session-Id")
-            if session:
+            if session and same_origin:
                 self.session_id = session
-            raw = response.read(2_000_001)
-            if len(raw) > 2_000_000:
-                raise RuntimeError(f"MCP {self.name}: response too large")
-            body = raw.decode("utf-8", "replace")
-        if not body.strip():
-            return None
-        if body.lstrip().startswith("{"):
-            return json.loads(body)
-        req_id = payload.get("id")
-        message = None
-        for line in body.splitlines():
-            if line.startswith("data:"):
-                try:
-                    parsed = json.loads(line[5:].strip())
-                except ValueError:
-                    continue
-                if isinstance(parsed, dict):
-                    if req_id is not None and parsed.get("id") == req_id:
-                        return parsed
-                    if "result" in parsed or "error" in parsed or message is None:
-                        message = parsed
-        return message
+            return _read_mcp_response(response, payload, self.name)
 
     def _call(self, method: str, params: dict | None = None) -> dict:
         self._next_id += 1

@@ -9,6 +9,7 @@ import ipaddress
 import socket
 import ssl
 import threading
+import time
 import urllib.error
 from pathlib import Path
 
@@ -528,3 +529,425 @@ def test_real_ipv6_loopback_pinned_transport(monkeypatch):
     finally:
         srv6.shutdown()
         srv6.server_close()
+
+
+def test_http11_keep_alive_never_reuses_sockets_and_closes_cleanly(monkeypatch):
+    """Even when HTTP/1.1 server replies Connection: keep-alive, each MCP call
+    opens and closes a distinct TCP socket rather than pooling/reusing sockets."""
+    observed = {"ports": [], "conn_headers": [], "disconnected": 0}
+
+    class KeepAliveServer(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+    class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def handle(self):
+            observed["ports"].append(self.client_address[1])
+            try:
+                super().handle()
+            finally:
+                observed["disconnected"] += 1
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            observed["conn_headers"].append(
+                (self.headers.get("Connection") or "").lower()
+            )
+            body = b'{"jsonrpc":"2.0","id":1,"result":{"keepalive":"ok"}}'
+            self.send_response(200)
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, format, *args):
+            pass
+
+    httpd = KeepAliveServer(("127.0.0.1", 0), KeepAliveHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(mcp_mod, "_is_restricted_ip", lambda ip: False)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, p, family=0, type=0, proto=0, flags=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))
+            ],
+        )
+        srv = McpServer(
+            {"name": "ka", "url": f"http://ka.example:{port}/mcp", "tools": ["t"]},
+            timeout=2,
+        )
+        r1 = srv._post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        r2 = srv._post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert r1 == {"jsonrpc": "2.0", "id": 1, "result": {"keepalive": "ok"}}
+        assert r2 == {"jsonrpc": "2.0", "id": 1, "result": {"keepalive": "ok"}}
+        assert observed["conn_headers"] == ["close", "close"]
+        assert len(observed["ports"]) == 2
+        assert len(set(observed["ports"])) == 2
+        deadline = time.monotonic() + 2.0
+        while observed["disconnected"] < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert observed["disconnected"] == 2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_cross_origin_redirect_followed_by_next_request_isolates_headers_and_sockets(
+    monkeypatch,
+):
+    """After a cross-origin redirect strips Authorization/Mcp-Session-Id to origin B,
+    a follow-up request on the client connects cleanly to origin A on a new socket."""
+    seen_a = {"calls": 0, "ports": [], "auth": [], "session": []}
+    seen_b = {"calls": 0, "ports": [], "headers": None}
+
+    class ServerB(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+    class HandlerB(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            seen_b["calls"] += 1
+            seen_b["ports"].append(self.client_address[1])
+            seen_b["headers"] = {k.lower(): v for k, v in self.headers.items()}
+            body = b'{"jsonrpc":"2.0","id":1,"result":{"from":"b"}}'
+            self.send_response(200)
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Mcp-Session-Id", "sess-from-b")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv_b = ServerB(("127.0.0.1", 0), HandlerB)
+    port_b = srv_b.server_address[1]
+
+    class ServerA(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+    class HandlerA(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            seen_a["calls"] += 1
+            seen_a["ports"].append(self.client_address[1])
+            seen_a["auth"].append(self.headers.get("Authorization"))
+            seen_a["session"].append(self.headers.get("Mcp-Session-Id"))
+            if seen_a["calls"] == 1:
+                self.send_response(302)
+                self.send_header("Location", f"http://b.example:{port_b}/final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b'{"jsonrpc":"2.0","id":2,"result":{"from":"a-direct"}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv_a = ServerA(("127.0.0.1", 0), HandlerA)
+    port_a = srv_a.server_address[1]
+    ta = threading.Thread(target=srv_a.serve_forever, daemon=True)
+    tb = threading.Thread(target=srv_b.serve_forever, daemon=True)
+    ta.start()
+    tb.start()
+    try:
+        monkeypatch.setattr(mcp_mod, "_is_restricted_ip", lambda ip: False)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, p, family=0, type=0, proto=0, flags=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))
+            ],
+        )
+        monkeypatch.setenv("MCP_REDIR_TOKEN", "top-secret-origin-a-token")
+        srv = McpServer(
+            {
+                "name": "redir-followup",
+                "url": f"http://a.example:{port_a}/mcp",
+                "tools": ["t"],
+                "auth_env": "MCP_REDIR_TOKEN",
+            },
+            timeout=2,
+        )
+        srv.session_id = "sess-origin-a"
+        first = srv._post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert first == {"jsonrpc": "2.0", "id": 1, "result": {"from": "b"}}
+        assert "authorization" not in seen_b["headers"]
+        assert "mcp-session-id" not in seen_b["headers"]
+
+        second = srv._post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert second == {"jsonrpc": "2.0", "id": 2, "result": {"from": "a-direct"}}
+        assert seen_a["calls"] == 2
+        assert seen_b["calls"] == 1
+        assert seen_a["auth"] == [
+            "Bearer top-secret-origin-a-token",
+            "Bearer top-secret-origin-a-token",
+        ]
+        assert seen_a["session"] == ["sess-origin-a", "sess-origin-a"]
+        assert srv.session_id == "sess-origin-a"
+        all_ports = seen_a["ports"] + seen_b["ports"]
+        assert len(all_ports) == 3
+        assert len(set(all_ports)) == 3
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+        srv_b.shutdown()
+        srv_b.server_close()
+
+
+def test_chunked_http_response_decoded_end_to_end(monkeypatch):
+    """Real HTTP/1.1 Transfer-Encoding: chunked multi-chunk JSON-RPC response."""
+
+    class ChunkedHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Mcp-Session-Id", "chunked-sess-1")
+            self.end_headers()
+            parts = [
+                b'{"jsonrpc":"2.0",',
+                b'"id":1,"result":{"chunked":true,',
+                b'"value":"ok-42"}}',
+            ]
+            for part in parts:
+                self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+        def log_message(self, format, *args):
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), ChunkedHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setattr(mcp_mod, "_is_restricted_ip", lambda ip: False)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, p, family=0, type=0, proto=0, flags=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))
+            ],
+        )
+        srv = McpServer(
+            {"name": "chunked", "url": f"http://c.example:{port}/mcp", "tools": ["t"]},
+            timeout=2,
+        )
+        res = srv._post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert res == {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"chunked": True, "value": "ok-42"},
+        }
+        assert srv.session_id == "chunked-sess-1"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_long_running_sse_response_streams_and_closes_on_match(monkeypatch):
+    """Long-running SSE stream returns immediately once matching id arrives,
+    without blocking until timeout even if server keeps the stream open."""
+    release_server = threading.Event()
+    server_finished = threading.Event()
+
+    class SseServer(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+    class SseHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Mcp-Session-Id", "sse-sess-99")
+            self.end_headers()
+
+            def write_chunk(data: bytes) -> None:
+                self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                self.wfile.flush()
+
+            write_chunk(b": keepalive\n\n")
+            time.sleep(0.05)
+            write_chunk(
+                b'data: {"jsonrpc":"2.0","method":"notifications/progress",'
+                b'"params":{"progress":50}}\n\n'
+            )
+            time.sleep(0.05)
+            write_chunk(
+                b'data: {"jsonrpc":"2.0","id":1,"result":{"streamed":"ok"}}\n\n'
+            )
+            release_server.wait(timeout=4.0)
+            server_finished.set()
+
+        def log_message(self, format, *args):
+            pass
+
+    httpd = SseServer(("127.0.0.1", 0), SseHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setattr(mcp_mod, "_is_restricted_ip", lambda ip: False)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, p, family=0, type=0, proto=0, flags=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))
+            ],
+        )
+        srv = McpServer(
+            {"name": "sse", "url": f"http://sse.example:{port}/mcp", "tools": ["t"]},
+            timeout=2,
+        )
+        started = time.monotonic()
+        res = srv._post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        elapsed = time.monotonic() - started
+        assert res == {"jsonrpc": "2.0", "id": 1, "result": {"streamed": "ok"}}
+        assert srv.session_id == "sse-sess-99"
+        assert elapsed < 1.5
+    finally:
+        release_server.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_tls_validation_enforced_across_sequential_keepalive_and_redirect_connections(
+    tmp_path, monkeypatch
+):
+    """Real HTTPS servers returning Connection: keep-alive: verifies sequential TLS
+    connections use fresh TCP sockets and still reject untrusted certs on redirect."""
+    good_dir = tmp_path / "ka_good"
+    bad_dir = tmp_path / "ka_bad"
+    good_dir.mkdir()
+    bad_dir.mkdir()
+    ca_pem, good_cert, good_key = _build_ca_and_leaf(good_dir, ["tls-a.example"])
+    _, bad_cert, bad_key = _build_ca_and_leaf(bad_dir, ["tls-b.example"])
+
+    observed = {"a_ports": [], "a_calls": 0, "b_handshakes": 0}
+    client_ctx = ssl.create_default_context(cafile=str(ca_pem))
+
+    class TlsServer(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+    class BadTlsHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            observed["b_handshakes"] += 1
+            body = b'{"jsonrpc":"2.0","id":2,"result":{"never":true}}'
+            self.send_response(200)
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    bad_srv = TlsServer(("127.0.0.1", 0), BadTlsHandler)
+    bad_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    bad_ctx.load_cert_chain(certfile=str(bad_cert), keyfile=str(bad_key))
+    bad_srv.socket = bad_ctx.wrap_socket(bad_srv.socket, server_side=True)
+    bad_port = bad_srv.server_address[1]
+
+    class GoodTlsHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            observed["a_calls"] += 1
+            observed["a_ports"].append(self.client_address[1])
+            if observed["a_calls"] <= 2:
+                body = b'{"jsonrpc":"2.0","id":1,"result":{"tls":"reuse-safe"}}'
+                self.send_response(200)
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(302)
+            self.send_header("Location", f"https://tls-b.example:{bad_port}/bad")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    good_srv = TlsServer(("127.0.0.1", 0), GoodTlsHandler)
+    good_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    good_ctx.load_cert_chain(certfile=str(good_cert), keyfile=str(good_key))
+    good_srv.socket = good_ctx.wrap_socket(good_srv.socket, server_side=True)
+    good_port = good_srv.server_address[1]
+
+    tg = threading.Thread(target=good_srv.serve_forever, daemon=True)
+    tb = threading.Thread(target=bad_srv.serve_forever, daemon=True)
+    tg.start()
+    tb.start()
+    try:
+        monkeypatch.setattr(mcp_mod, "_is_restricted_ip", lambda ip: False)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, p, family=0, type=0, proto=0, flags=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))
+            ],
+        )
+        srv = McpServer(
+            {
+                "name": "tls-ka",
+                "url": f"https://tls-a.example:{good_port}/mcp",
+                "tools": ["t"],
+            },
+            timeout=2,
+            ssl_context=client_ctx,
+        )
+        assert srv._post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) == {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tls": "reuse-safe"},
+        }
+        assert srv._post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) == {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tls": "reuse-safe"},
+        }
+        assert len(set(observed["a_ports"])) == 2
+        with pytest.raises(urllib.error.URLError):
+            srv._post({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        assert observed["b_handshakes"] == 0
+    finally:
+        good_srv.shutdown()
+        good_srv.server_close()
+        bad_srv.shutdown()
+        bad_srv.server_close()
