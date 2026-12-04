@@ -94,6 +94,9 @@ def test_https_pinned_connection_preserves_sni_and_host_header(monkeypatch):
             pass
 
     class FakeContext:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
         def wrap_socket(self, sock, server_hostname=None):
             observed["sni"] = server_hostname
             return FakeWrappedSock()
