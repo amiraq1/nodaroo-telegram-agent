@@ -6,10 +6,10 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from nodaroo.security import SECRET_RE, atomic_write_text
+from nodaroo.security import atomic_write_text, redact_secrets
 
 MEMORY_MAX_NOTES = 100
 MEMORY_MAX_NOTE_CHARS = 500
@@ -72,12 +72,13 @@ def remember_note(
     max_notes: int = MEMORY_MAX_NOTES,
     max_note_chars: int = MEMORY_MAX_NOTE_CHARS,
     max_chats: int = 200,
+    literal_secrets: Iterable[str] = (),
 ) -> tuple[bool, str]:
     """Save one note for chat_id. Returns (ok, user_message)."""
     cleaned = " ".join(text.split())[:max_note_chars].strip()
     if not cleaned:
         return False, "اكتب شنو تريدني أتذكر بعد الأمر."
-    if SECRET_RE.search(cleaned):
+    if redact_secrets(cleaned, literal_secrets=literal_secrets) != cleaned:
         return (
             False,
             "هذا يبدو سرًا (مفتاح/توكن) — ما أحفظ الأسرار بالذاكرة. غيّره إذا انكشف.",

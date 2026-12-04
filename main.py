@@ -128,6 +128,9 @@ from nodaroo.security import (
     owner_state as _owner_state_from,
 )
 from nodaroo.security import (
+    redact_literal_secrets as _redact_literal_secrets,
+)
+from nodaroo.security import (
     redact_secrets as _redact_secrets,
 )
 from nodaroo.security import (
@@ -178,6 +181,13 @@ def load_secrets():
 
 
 TELEGRAM_TOKEN, GEMINI_API_KEY, ALLOWED_USER_IDS, OWNER_CLAIM_TOKEN = load_secrets()
+
+if OWNER_CLAIM_TOKEN and len(OWNER_CLAIM_TOKEN) < 12:
+    print(
+        "WARNING: OWNER_CLAIM_TOKEN is shorter than 12 characters; use a "
+        "strong random token for production.",
+        flush=True,
+    )
 
 # Fail-closed default for unconfigured /claim bootstrap.
 if not ALLOWED_USER_IDS and not OWNER_CLAIM_TOKEN:
@@ -333,6 +343,7 @@ def remember_note(chat_id, text):
         max_notes=MEMORY_MAX_NOTES,
         max_note_chars=MEMORY_MAX_NOTE_CHARS,
         max_chats=MEMORY_MAX_CHATS,
+        literal_secrets=_active_literal_secrets(),
     )
 
 
@@ -459,6 +470,8 @@ def ask_mcp(prompt, chat_id=None):
             server, tool_name = mapping.get(call.name, (None, None))
             if server is None:
                 result = "أداة غير معروفة أو غير مسموحة."
+            elif call.args is not None and not isinstance(call.args, dict):
+                result = "معاملات الأداة غير صالحة."
             elif not is_readonly_mcp_tool(server, tool_name):
                 aid = create_mcp_approval(
                     chat_id, server.name, tool_name, dict(call.args or {})
@@ -677,6 +690,10 @@ def rate_limited(user_id):
         return False
 
 
+def _scrub_outgoing(text):
+    return _redact_literal_secrets(text, literal_secrets=_active_literal_secrets())
+
+
 def send_long(message, text):
     return _send_long(
         bot,
@@ -685,11 +702,12 @@ def send_long(message, text):
         max_chunks=MAX_REPLY_CHUNKS,
         truncation_note=TRUNCATION_NOTE,
         log_fn=log_error,
+        scrub_fn=_scrub_outgoing,
     )
 
 
 def reply(message, text):
-    _send_reply(bot, message, text, log_fn=log_error)
+    _send_reply(bot, message, text, log_fn=log_error, scrub_fn=_scrub_outgoing)
 
 
 def _send_typing_action(chat_id):

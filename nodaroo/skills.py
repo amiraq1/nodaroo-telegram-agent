@@ -89,7 +89,10 @@ def load_skills(skills_dir: Path, max_instruction_chars: int = 6000) -> dict[str
     }
     if not skills_dir.is_dir():
         return skills
+    resolved_root = skills_dir.resolve()
     for path in sorted(skills_dir.glob("*.md")):
+        if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
+            continue
         key = path.stem.lower()
         if key in BUILTIN_SKILLS:
             print(

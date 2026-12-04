@@ -24,10 +24,12 @@ def send_reply(
     message: object,
     text: str,
     log_fn: Callable[[str, BaseException], None],
+    scrub_fn: Callable[[str], str] | None = None,
 ) -> bool:
     """Reply to a Telegram message, logging any transport failure."""
+    safe_text = scrub_fn(text) if scrub_fn is not None else text
     try:
-        bot_obj.reply_to(message, text)
+        bot_obj.reply_to(message, safe_text)
         return True
     except Exception as error:
         log_fn("send", error)
@@ -53,9 +55,11 @@ def send_long(
     max_chunks: int,
     truncation_note: str,
     log_fn: Callable[[str, BaseException], None],
+    scrub_fn: Callable[[str], str] | None = None,
 ) -> int:
     """Send text in bounded chunks; report partial delivery and return sent count."""
-    chunks = split_text(text)
+    safe_text = scrub_fn(text) if scrub_fn is not None else text
+    chunks = split_text(safe_text)
     if len(chunks) > max_chunks:
         chunks = chunks[:max_chunks]
         chunks[-1] = chunks[-1][: 3900 - len(truncation_note)] + truncation_note
@@ -74,6 +78,7 @@ def send_long(
             message,
             f"تم إرسال {sent} من {total} أجزاء فقط (خطأ في الإرسال).",
             log_fn,
+            scrub_fn=scrub_fn,
         )
     return sent
 

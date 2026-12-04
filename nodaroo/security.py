@@ -26,7 +26,8 @@ SECRET_RE = re.compile(
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|\d{8,}:[A-Za-z0-9_-]{30,}"
     r"|Bearer[ \t]+[A-Za-z0-9._~+/=-]{16,}"
-    r"|Authorization[ \t]*:[ \t]*(?:Bearer|Basic|Token)[ \t]+[^\s\"';,]+"
+    r"|Authorization[ \t]*:[ \t]*(?:Bearer|Basic|Token)[ \t]+"
+    r"(?!<)[A-Za-z0-9._~+/=-]{8,}"
     r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)"
 )
 URL_SECRET_RE = re.compile(
@@ -34,21 +35,36 @@ URL_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 STRUCTURED_SECRET_RE = re.compile(
-    r"([\"']?(?:api_?key|access_?token|auth_?token|secret|password)"
+    r"(?<![A-Za-z0-9_])([\"']?(?:api_?key|access_?token|auth_?token"
+    r"|client_?secret|bot_?token|x-api-key|secret|password)"
     r"[\"']?\s*[:=]\s*[\"']?)"
-    r"(?!\[redacted\])([^\s\"',}]{8,})([\"']?)",
+    r"(?!\[redacted\])([^\s\"',}]{8,})([\"']?)"
+    r"|(\"token\"\s*:\s*\")(?!\[redacted\])([^\"]{8,})(\")",
     re.IGNORECASE,
 )
 
 
-def redact_secrets(text: object, literal_secrets: Iterable[str] = ()) -> str:
-    """Redact literal secrets, URL query credentials, and known token patterns."""
+def redact_literal_secrets(text: object, literal_secrets: Iterable[str] = ()) -> str:
+    """Replace only active runtime secret strings >= MIN_LITERAL_SECRET_LEN."""
     out = str(text)
     for secret in literal_secrets:
         if secret and len(secret) >= MIN_LITERAL_SECRET_LEN:
             out = out.replace(secret, "[redacted]")
+    return out
+
+
+def redact_secrets(text: object, literal_secrets: Iterable[str] = ()) -> str:
+    """Redact literal secrets, URL query credentials, and known token patterns."""
+    out = redact_literal_secrets(text, literal_secrets=literal_secrets)
     out = URL_SECRET_RE.sub(r"\1[redacted]", out)
-    out = STRUCTURED_SECRET_RE.sub(r"\1[redacted]\3", out)
+    out = STRUCTURED_SECRET_RE.sub(
+        lambda m: (
+            f"{m.group(1)}[redacted]{m.group(3)}"
+            if m.group(1) is not None
+            else f"{m.group(4)}[redacted]{m.group(6)}"
+        ),
+        out,
+    )
     return SECRET_RE.sub("[redacted]", out)
 
 
