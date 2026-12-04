@@ -108,33 +108,67 @@ An adversarial, line-by-line security review and transport integration verificat
 
 ---
 
-## 8. Reproduction & Cross-Platform Verification Evidence
+## 8. HTTP Keep-Alive, Chunked, SSE & Session Isolation Evidence
 
-- **Pre-fix isolated worktree reproduction (`0669032` + `tests/security` from `608c248`):**
-  - `pytest tests/security -v -p no:cacheprovider` → **`24 failed, 35 passed in 13.69s`** (reproducing S1–S6). Worktree removed cleanly afterwards.
-- **Post-fix Windows (`Python 3.12.13`):**
-  - `.\.venv\Scripts\python.exe -m compileall -q main.py nodaroo tests` → exit `0`
-  - `uvx ruff check --select E,F,W,B,UP,S main.py nodaroo tests` → exit `0` (`All checks passed!`)
-  - `.\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider` → **`210 passed, 3 skipped in 82.43s`**, exit `0` (the 3 skipped tests are POSIX `chmod 0o600` permission checks skipped on Windows)
-  - `uvx pip-audit -r requirements.txt` & `uvx pip-audit -r requirements-dev.txt` → exit `0` (`No known vulnerabilities found`)
-  - `git diff --check` → exit `0`
-- **Post-fix Linux (`Ubuntu 24.04` WSL2, `Python 3.12.3`):**
-  - `.venv/bin/python -m compileall -q main.py nodaroo tests` → exit `0`
-  - `.venv/bin/ruff check --select E,F,W,B,UP,S main.py nodaroo tests` → exit `0` (`All checks passed!`)
-  - `.venv/bin/python -m pytest tests -q -p no:cacheprovider` → **`213 passed in 43.91s`**, exit `0` (all POSIX `0o600` & concurrency tests pass; 0 skipped)
-  - `.venv/bin/pip-audit --local` → exit `0` (`No known vulnerabilities found`)
+- **Keep-Alive & zero connection-pool reuse (`test_http11_keep_alive_never_reuses_sockets_and_closes_cleanly`):**
+  - Verified against a live `HTTP/1.1` `ThreadingHTTPServer` returning `Connection: keep-alive`: two sequential `McpServer._post()` calls opened two distinct client TCP source ports, sent `Connection: close`, and closed both sockets cleanly without pooling.
+- **Cross-origin redirect follow-up & session isolation (`test_cross_origin_redirect_followed_by_next_request_isolates_headers_and_sockets`, [nodaroo/mcp.py:464-483](file:///d:/nodaroo-telegram-agent/nodaroo/mcp.py#L464-L483)):**
+  - Verified that after a `302` cross-origin redirect from origin `A` to origin `B`, `B` received neither `Authorization` nor `Mcp-Session-Id`, `B`'s `Mcp-Session-Id` did not overwrite `A`'s `srv.session_id`, and a subsequent `srv._post()` re-connected directly to `A` on a new socket with `A`'s original session and credentials.
+- **TLS validation under sequential Keep-Alive & redirect (`test_tls_validation_enforced_across_sequential_keepalive_and_redirect_connections`):**
+  - Verified sequential HTTPS `keep-alive` requests use distinct client sockets and a subsequent redirect to an untrusted CA is rejected before any HTTP request reaches server `B`.
+- **Chunked & long-running SSE streaming (`test_chunked_http_response_decoded_end_to_end`, `test_long_running_sse_response_streams_and_closes_on_match`, [nodaroo/mcp.py:299-375](file:///d:/nodaroo-telegram-agent/nodaroo/mcp.py#L299-L375)):**
+  - Verified `Transfer-Encoding: chunked` multi-chunk JSON assembly and incremental `_read_mcp_response()` SSE parsing returning immediately upon matching `id` (`< 1.5s`) even when the server holds the SSE stream open.
 
 ---
 
-## 9. Remaining Limitations & Release Gate Status
+## 9. Public HTTPS Staging & Private Destination Rejection
+
+- **Deliberately prohibited private destination rejection (`PASSED`):**
+  - `McpServer` rejected `http://127.0.0.1/mcp`, `http://192.168.1.50/mcp`, and `http://169.254.169.254/latest/meta-data/` synchronously with `ValueError` (`socket_calls: 0` via instrumented `socket.create_connection`).
+- **Configured default public endpoint check (`https://mcp.parallel.ai/mcp`):**
+  - DNS resolution & pinning returned `['104.18.14.59', '104.18.15.59']`, and TLS CA chain / SNI / hostname handshake reached the remote endpoint, which responded `HTTP Error 429: Too Many Requests` on `initialize`.
+- **Controlled public HTTPS staging (`BLOCKED`):**
+  - No controlled, publicly reachable HTTPS MCP staging server with a valid CA-signed certificate, read-only tool, and mutating tool is provisioned in this workspace. Reported honestly as **`BLOCKED`** rather than substituting loopback tests.
+
+---
+
+## 10. Reproduction, Cross-Platform Verification & GitHub Actions CI
+
+- **Pre-fix isolated worktree reproduction (`0669032` + `tests/security` from `608c248`):**
+  - `pytest tests/security -v -p no:cacheprovider` → **`24 failed, 35 passed in 13.69s`** (reproducing S1–S6). Worktree removed cleanly afterwards.
+- **Local Windows (`Python 3.12.13`, `cryptography==51.0.1`):**
+  - `.\.venv\Scripts\python.exe -m compileall -q main.py nodaroo tests` → exit `0`
+  - `uvx ruff check --select E,F,W,B,UP,S main.py nodaroo tests` → exit `0` (`All checks passed!`)
+  - `.\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider` → **`215 passed, 3 skipped in 108.10s`**, exit `0` *(the 3 skipped tests are POSIX `chmod 0o600` permission checks on Windows)*
+  - `uvx pip-audit -r requirements.txt` & `uvx pip-audit -r requirements-dev.txt` → exit `0` (`No known vulnerabilities found`)
+  - `git diff --check` → exit `0`
+- **Local Linux (`Ubuntu 24.04` WSL2, `Python 3.12.3`, `cryptography==51.0.1`):**
+  - `.venv/bin/python -m compileall -q main.py nodaroo tests` → exit `0`
+  - `.venv/bin/ruff check --select E,F,W,B,UP,S main.py nodaroo tests` → exit `0` (`All checks passed!`)
+  - `.venv/bin/python -m pytest tests -q -p no:cacheprovider` → **`218 passed in 43.26s`**, exit `0` *(all POSIX `0o600` & concurrency tests pass; 0 skipped)*
+  - `uv pip compile requirements.txt` & `requirements-dev.txt` + `.venv/bin/pip-audit --no-deps --disable-pip` + `--local` → exit `0` (`No known vulnerabilities found`; direct `pip-audit -r` inside WSL2 without `python3.12-venv` hit `ensurepip` missing, resolved cleanly via `uv pip compile`)
+- **Pull Request & GitHub Actions CI (Run [`47338646487`](https://github.com/amiraq1/nodaroo-telegram-agent/actions/runs/47338646487) on [PR #3](https://github.com/amiraq1/nodaroo-telegram-agent/pull/3), commit `c4a544b`):**
+  - [`test (ubuntu-latest, 3.12)`](https://github.com/amiraq1/nodaroo-telegram-agent/actions/runs/47338646487/job/145060429257) → **`pass` (41s)**: Ruff clean, **`218 passed in 24.66s`** (0 skipped)
+  - [`test (windows-latest, 3.12)`](https://github.com/amiraq1/nodaroo-telegram-agent/actions/runs/47338646487/job/145060429792) → **`pass` (57s)**: Ruff clean, **`215 passed, 3 skipped in 22.43s`** (3 POSIX permission skips expected)
+  - [`dependency-audit`](https://github.com/amiraq1/nodaroo-telegram-agent/actions/runs/47338646487/job/145060429733) → **`pass` (24s)**: `pip-audit -r requirements.txt` & `pip-audit -r requirements-dev.txt` both report `No known vulnerabilities found`
+
+---
+
+## 11. Migration Notes, Remaining Risks & Final Status
+
+### Migration Instructions
+See [CHANGELOG.md](file:///d:/nodaroo-telegram-agent/CHANGELOG.md) for complete release notes and migration steps covering:
+1. Fail-closed `/claim` (`ALLOW_OWNER_CLAIM_BOOTSTRAP` defaults to `False`; prefer `ALLOWED_USER_IDS` or `OWNER_CLAIM_TOKEN`).
+2. `OWNER_CLAIM_TOKEN` 32+ character enforcement (rotate any legacy `< 32`-character token locally using `python -c "import secrets; print(secrets.token_urlsafe(32))"`).
+3. MCP private destination blocking (`allowPrivate: true` per server in `mcp.json` or `MCP_ALLOW_PRIVATE_URLS=true` when intentional local/LAN MCP endpoints are needed).
 
 ### Remaining Limitations & Residual Risks
-1. **External live network services (`NOT EXERCISED IN OFFLINE SUITE`):** Live Telegram Bot API, Gemini API, public internet recursive DNS resolvers, and real external remote MCP servers were not contacted during verification; transport TLS/socket tests used loopback sockets (`127.0.0.1` / `::1`) with ephemeral test CAs and controlled `getaddrinfo`/`_is_restricted_ip` hooks.
+1. **Controlled Public HTTPS MCP Staging (`BLOCKED`):** Live remote public staging verification (end-to-end public MCP `initialize`, `tools/list`, read-only execution, and mutating `/approve` against a controlled public HTTPS server) plus live Telegram Bot API / Gemini API staging tests were not exercised in CI/local verification.
 2. **Combined IPv6+TLS loopback:** IPv6 TCP transport was exercised with plaintext HTTP on `::1` and HTTPS+TLS pinning was exercised on `127.0.0.1`; IPv6 bracket stripping for TLS SNI (`[fc00::1]` → `fc00::1`) is verified by inspection rather than a separate `::1` TLS handshake test.
 3. **Owner explicit opt-ins (`ACCEPTED RESIDUAL RISK`):** `allowPrivate: true` / `MCP_ALLOW_PRIVATE_URLS=true` intentionally permits private targets and ambient proxies, and `tools: ["*"]` trusts the configured MCP server allowlist.
 4. **Short arbitrary literal tokens (`< 8` chars):** `MIN_LITERAL_SECRET_LEN = 8` prevents corrupting ordinary prose words; deployment secrets must be long random tokens (`OWNER_CLAIM_TOKEN >= 32` chars is enforced).
-5. **Human review pending:** All verification above reflects agent self-review, automated adversarial verification, and local transport integration verification; **independent human review is still required before production push/merge**.
+5. **Independent human review pending:** PR [#3](https://github.com/amiraq1/nodaroo-telegram-agent/pull/3) is open against `main` without auto-merge; independent human maintainer approval is required prior to merge.
 
 ### Release Gate Status
-- **Transport Integration Gate:** **`TRANSPORT VERIFIED — READY FOR HUMAN REVIEW`**
-- **Overall Release Gate:** **`CONDITIONAL GO — LIMITED RESIDUAL RISKS`** (ready for GitHub Actions CI + one live staging Telegram/MCP smoke test once independently reviewed by a human maintainer).
+- **PR & CI Status:** **`READY FOR HUMAN PR REVIEW`** (GitHub Actions Ubuntu, Windows, and `pip-audit` all green on [PR #3](https://github.com/amiraq1/nodaroo-telegram-agent/pull/3))
+- **Deployment Gate:** **`CONDITIONAL GO`** *(Controlled Public HTTPS Staging `BLOCKED` due to no provisioned public staging host + live Telegram/Gemini smoke test pending; do not merge without explicit maintainer authorization.)*
