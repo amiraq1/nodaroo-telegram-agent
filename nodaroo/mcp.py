@@ -151,47 +151,84 @@ def validate_mcp_destination(
     )
 
 
+def _require_strict_ssl_context(context: ssl.SSLContext) -> None:
+    """Reject any SSLContext that disables certificate or hostname checks."""
+    if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+        raise ValueError(
+            "MCP HTTPS context must enforce CERT_REQUIRED and check_hostname"
+        )
+
+
+def _connect_first_target(
+    targets: tuple[str, ...],
+    port: int,
+    timeout: float | None,
+    source_address: tuple[str, int] | None,
+) -> socket.socket:
+    """Connect sequentially across validated pinned targets without re-resolving DNS."""
+    last_error: OSError | None = None
+    for target in targets:
+        try:
+            return socket.create_connection((target, port), timeout, source_address)
+        except OSError as error:
+            last_error = error
+    raise last_error or OSError("No validated target addresses available")
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+    def __init__(self, host, port=None, pinned_ips=None, **kwargs):
         super().__init__(host, port=port, **kwargs)
-        self._pinned_ip = pinned_ip
+        self._pinned_ips = tuple(pinned_ips or ())
 
     def connect(self):
-        target = self._pinned_ip or self.host
-        self.sock = socket.create_connection(
-            (target, self.port), self.timeout, self.source_address
+        self.sock = _connect_first_target(
+            self._pinned_ips or (self.host,),
+            self.port,
+            self.timeout,
+            self.source_address,
         )
         if self._tunnel_host:
             self._tunnel()
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+    def __init__(self, host, port=None, pinned_ips=None, **kwargs):
         super().__init__(host, port=port, **kwargs)
-        self._pinned_ip = pinned_ip
+        _require_strict_ssl_context(self._context)
+        self._pinned_ips = tuple(pinned_ips or ())
 
     def connect(self):
-        target = self._pinned_ip or self.host
-        raw_sock = socket.create_connection(
-            (target, self.port), self.timeout, self.source_address
+        raw_sock = _connect_first_target(
+            self._pinned_ips or (self.host,),
+            self.port,
+            self.timeout,
+            self.source_address,
         )
-        if self._tunnel_host:
-            self.sock = raw_sock
-            self._tunnel()
-            server_hostname = self._tunnel_host
-        else:
-            server_hostname = self.host
-        self.sock = self._context.wrap_socket(
-            raw_sock, server_hostname=server_hostname
-        )
+        try:
+            if self._tunnel_host:
+                self.sock = raw_sock
+                self._tunnel()
+                server_hostname = self._tunnel_host
+            else:
+                server_hostname = self.host
+            if server_hostname.startswith("[") and server_hostname.endswith("]"):
+                server_hostname = server_hostname[1:-1]
+            self.sock = self._context.wrap_socket(
+                raw_sock, server_hostname=server_hostname
+            )
+        except Exception:
+            raw_sock.close()
+            raise
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
-        pinned_ip = getattr(req, "_pinned_ip", None)
+        pinned_ips = getattr(req, "_pinned_ips", None)
+        if pinned_ips is None and getattr(req, "_pinned_ip", None):
+            pinned_ips = (req._pinned_ip,)
         return self.do_open(
             lambda host, **kw: _PinnedHTTPConnection(
-                host, pinned_ip=pinned_ip, **kw
+                host, pinned_ips=pinned_ips, **kw
             ),
             req,
         )
@@ -199,16 +236,35 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, context=None):
-        super().__init__(context=context or ssl.create_default_context())
+        ctx = context or ssl.create_default_context()
+        _require_strict_ssl_context(ctx)
+        super().__init__(context=ctx)
 
     def https_open(self, req):
-        pinned_ip = getattr(req, "_pinned_ip", None)
+        pinned_ips = getattr(req, "_pinned_ips", None)
+        if pinned_ips is None and getattr(req, "_pinned_ip", None):
+            pinned_ips = (req._pinned_ip,)
         return self.do_open(
             lambda host, **kw: _PinnedHTTPSConnection(
-                host, pinned_ip=pinned_ip, context=self._context, **kw
+                host, pinned_ips=pinned_ips, context=self._context, **kw
             ),
             req,
         )
+
+
+def _origin_key(parts: urllib.parse.SplitResult) -> tuple[str, str, int]:
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").rstrip(".").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _strip_sensitive_headers(req: urllib.request.Request) -> None:
+    """Remove sensitive session and auth headers case-insensitively on redirect."""
+    sensitive = {"authorization", "mcp-session-id"}
+    for mapping in (req.headers, req.unredirected_hdrs):
+        for key in [k for k in mapping if k.lower() in sensitive]:
+            mapping.pop(key, None)
 
 
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -218,26 +274,25 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
         self.allow_private = allow_private
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl.strip())
         old_parts = urllib.parse.urlsplit(req.full_url)
-        new_parts = urllib.parse.urlsplit(newurl.strip())
+        new_parts = urllib.parse.urlsplit(resolved_url)
         if (
             old_parts.scheme.lower() == "https"
             and new_parts.scheme.lower() == "http"
         ):
             raise ValueError("MCP redirect protocol downgrade (https -> http) rejected")
         pinned = _validate_and_resolve(
-            newurl, allow_private=self.allow_private, resolve_dns=True
+            resolved_url, allow_private=self.allow_private, resolve_dns=True
         )
-        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(
+            req, fp, code, msg, headers, resolved_url
+        )
         if redirected is not None:
             if pinned:
-                redirected._pinned_ip = pinned[0]
-            if (old_parts.scheme.lower(), old_parts.netloc.lower()) != (
-                new_parts.scheme.lower(),
-                new_parts.netloc.lower(),
-            ):
-                redirected.remove_header("Authorization")
-                redirected.remove_header("Mcp-Session-Id")
+                redirected._pinned_ips = tuple(pinned)
+            if _origin_key(old_parts) != _origin_key(new_parts):
+                _strip_sensitive_headers(redirected)
         return redirected
 
 
@@ -250,6 +305,7 @@ class McpServer:
         timeout: int = 30,
         max_result_chars: int = 12000,
         allow_private: bool = False,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.name = str(config.get("name") or "mcp")
         self.url = str(config["url"]).strip()
@@ -258,6 +314,9 @@ class McpServer:
             or config.get("allowPrivate")
             or config.get("allow_private")
         )
+        if ssl_context is not None:
+            _require_strict_ssl_context(ssl_context)
+        self._ssl_context = ssl_context
         try:
             validate_mcp_destination(
                 self.url, allow_private=self.allow_private, resolve_dns=False
@@ -309,19 +368,15 @@ class McpServer:
             method="POST",
         )
         if pinned_ips:
-            request._pinned_ip = pinned_ips[0]
+            request._pinned_ips = tuple(pinned_ips)
         if using_real_urlopen:
             handlers: list[urllib.request.BaseHandler] = [
-                _ValidatingRedirectHandler(self.allow_private)
+                _ValidatingRedirectHandler(self.allow_private),
+                _PinnedHTTPHandler(),
+                _PinnedHTTPSHandler(context=self._ssl_context),
             ]
             if not self.allow_private:
-                handlers.extend(
-                    [
-                        urllib.request.ProxyHandler({}),
-                        _PinnedHTTPHandler(),
-                        _PinnedHTTPSHandler(),
-                    ]
-                )
+                handlers.append(urllib.request.ProxyHandler({}))
             opener = urllib.request.build_opener(*handlers)
             cm = opener.open(request, timeout=self.timeout)
         else:
