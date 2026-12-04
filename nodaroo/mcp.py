@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -24,6 +26,9 @@ MCP_DEFAULT_SERVERS = [{
 MCP_ALLOWED_SCHEMES = {"http", "https"}
 MCP_APPROVAL_TTL = 300
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0/96")
 _RESTRICTED_HOSTS = {
     "localhost",
     "localhost.localdomain",
@@ -34,8 +39,17 @@ _REAL_URLOPEN = urllib.request.urlopen
 
 
 def _is_restricted_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_restricted_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_restricted_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and (
+            _is_restricted_ip(ip.teredo[0]) or _is_restricted_ip(ip.teredo[1])
+        ):
+            return True
+        if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL or ip in _IPV4_TRANSLATED:
+            return True
     if (
         ip.is_private
         or ip.is_loopback
@@ -43,26 +57,56 @@ def _is_restricted_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or not ip.is_global
     ):
         return True
     return isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET
 
 
-def validate_mcp_destination(
+def _is_ambiguous_ipv4(host: str) -> bool:
+    """Return True if host is accepted by inet_aton but not canonical IPv4."""
+    try:
+        ipaddress.IPv4Address(host)
+        return False
+    except ValueError:
+        pass
+    try:
+        socket.inet_aton(host)
+        return True
+    except OSError:
+        return False
+
+
+def _validate_and_resolve(
     url: str,
     allow_private: bool = False,
     resolve_dns: bool = False,
-) -> None:
-    """Validate MCP URL scheme, host, and (unless opted in) non-private IPs."""
+) -> list[str]:
+    """Validate MCP URL/host/port/SSRF policy and optionally resolve & pin IPs."""
     parts = urllib.parse.urlsplit(url.strip())
     scheme = parts.scheme.lower()
     if scheme not in MCP_ALLOWED_SCHEMES or not parts.hostname:
         raise ValueError("MCP url must be http(s) with a host")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("MCP url must not embed credentials")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("MCP url has an invalid port") from None
+    raw_host = parts.hostname
+    if "%" in raw_host:
+        raise ValueError("MCP host must not contain an IPv6 zone identifier")
+    host = raw_host.rstrip(".").lower()
+    if not host or ".." in host:
+        raise ValueError("MCP url has an invalid hostname")
     if allow_private:
-        return
-    host = parts.hostname.rstrip(".").lower()
+        return []
     if host in _RESTRICTED_HOSTS or host.endswith(".localhost"):
         raise ValueError(f"MCP host {host!r} is restricted (SSRF policy)")
+    if _is_ambiguous_ipv4(host):
+        raise ValueError(
+            f"MCP host {host!r} uses ambiguous non-canonical IPv4 notation"
+        )
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -70,42 +114,130 @@ def validate_mcp_destination(
     if ip is not None:
         if _is_restricted_ip(ip):
             raise ValueError(f"MCP IP {host!r} is restricted (SSRF policy)")
-        return
-    if resolve_dns:
-        port = parts.port or (443 if scheme == "https" else 80)
+        return [str(ip)]
+    if not resolve_dns:
+        return []
+    target_port = port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, target_port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise RuntimeError(f"MCP DNS resolution failed for {host!r}") from error
+    resolved: list[str] = []
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
         try:
-            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except OSError as error:
-            raise RuntimeError(f"MCP DNS resolution failed for {host!r}") from error
-        for info in infos:
-            addr = info[4][0].split("%", 1)[0]
-            try:
-                resolved_ip = ipaddress.ip_address(addr)
-            except ValueError:
-                continue
-            if _is_restricted_ip(resolved_ip):
-                raise ValueError(
-                    f"MCP host {host!r} resolved to restricted IP (SSRF policy)"
-                )
+            resolved_ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _is_restricted_ip(resolved_ip):
+            raise ValueError(
+                f"MCP host {host!r} resolved to restricted IP (SSRF policy)"
+            )
+        if addr not in resolved:
+            resolved.append(addr)
+    if not resolved:
+        raise RuntimeError(f"MCP DNS resolution returned no usable IPs for {host!r}")
+    return resolved
+
+
+def validate_mcp_destination(
+    url: str,
+    allow_private: bool = False,
+    resolve_dns: bool = False,
+) -> None:
+    """Validate MCP URL scheme, host, port, and (unless opted in) non-private IPs."""
+    _validate_and_resolve(
+        url, allow_private=allow_private, resolve_dns=resolve_dns
+    )
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        target = self._pinned_ip or self.host
+        self.sock = socket.create_connection(
+            (target, self.port), self.timeout, self.source_address
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        target = self._pinned_ip or self.host
+        raw_sock = socket.create_connection(
+            (target, self.port), self.timeout, self.source_address
+        )
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(
+            raw_sock, server_hostname=server_hostname
+        )
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        pinned_ip = getattr(req, "_pinned_ip", None)
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPConnection(
+                host, pinned_ip=pinned_ip, **kw
+            ),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context=None):
+        super().__init__(context=context or ssl.create_default_context())
+
+    def https_open(self, req):
+        pinned_ip = getattr(req, "_pinned_ip", None)
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPSConnection(
+                host, pinned_ip=pinned_ip, context=self._context, **kw
+            ),
+            req,
+        )
 
 
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 3
+
     def __init__(self, allow_private: bool) -> None:
         self.allow_private = allow_private
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        validate_mcp_destination(
+        old_parts = urllib.parse.urlsplit(req.full_url)
+        new_parts = urllib.parse.urlsplit(newurl.strip())
+        if (
+            old_parts.scheme.lower() == "https"
+            and new_parts.scheme.lower() == "http"
+        ):
+            raise ValueError("MCP redirect protocol downgrade (https -> http) rejected")
+        pinned = _validate_and_resolve(
             newurl, allow_private=self.allow_private, resolve_dns=True
         )
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is not None:
-            old_parts = urllib.parse.urlsplit(req.full_url)
-            new_parts = urllib.parse.urlsplit(redirected.full_url)
-            if (old_parts.scheme, old_parts.netloc) != (
-                new_parts.scheme,
-                new_parts.netloc,
+            if pinned:
+                redirected._pinned_ip = pinned[0]
+            if (old_parts.scheme.lower(), old_parts.netloc.lower()) != (
+                new_parts.scheme.lower(),
+                new_parts.netloc.lower(),
             ):
                 redirected.remove_header("Authorization")
+                redirected.remove_header("Mcp-Session-Id")
         return redirected
 
 
@@ -142,9 +274,10 @@ class McpServer:
             config.get("readOnly")
             or config.get("read_only")
             or config.get("readOnlyTools")
-            or []
         )
-        self.read_only_tools = {str(t) for t in ro}
+        self.read_only_tools = (
+            {str(t) for t in ro} if isinstance(ro, list) else set()
+        )
         self.auth_env = str(config.get("auth_env") or "")
         self.timeout = timeout
         self.max_result_chars = max_result_chars
@@ -164,7 +297,7 @@ class McpServer:
         if self.auth_env and os.environ.get(self.auth_env):
             headers["Authorization"] = "Bearer " + os.environ[self.auth_env]
         using_real_urlopen = urllib.request.urlopen is _REAL_URLOPEN
-        validate_mcp_destination(
+        pinned_ips = _validate_and_resolve(
             self.url,
             allow_private=self.allow_private,
             resolve_dns=using_real_urlopen,
@@ -175,10 +308,21 @@ class McpServer:
             headers=headers,
             method="POST",
         )
+        if pinned_ips:
+            request._pinned_ip = pinned_ips[0]
         if using_real_urlopen:
-            opener = urllib.request.build_opener(
+            handlers: list[urllib.request.BaseHandler] = [
                 _ValidatingRedirectHandler(self.allow_private)
-            )
+            ]
+            if not self.allow_private:
+                handlers.extend(
+                    [
+                        urllib.request.ProxyHandler({}),
+                        _PinnedHTTPHandler(),
+                        _PinnedHTTPSHandler(),
+                    ]
+                )
+            opener = urllib.request.build_opener(*handlers)
             cm = opener.open(request, timeout=self.timeout)
         else:
             cm = urllib.request.urlopen(request, timeout=self.timeout)  # noqa: S310
@@ -271,9 +415,9 @@ class McpServer:
                     "tools/call", {"name": name, "arguments": arguments}
                 )
             except urllib.error.HTTPError as error:
-                # 400/404 means the session is gone, so the call was not
-                # executed and re-sending it is safe. Timeouts and other errors
-                # are never automatically retried.
+                # 400/404 means the session is gone/missing before execution, so
+                # reconnecting and resending once is safe. Timeouts and 5xx
+                # errors are never automatically retried.
                 if error.code not in (400, 404):
                     raise
                 self.connect()
@@ -325,6 +469,7 @@ def load_mcp_servers(
     except (OSError, ValueError):
         servers = MCP_DEFAULT_SERVERS
     valid = []
+    seen_names: set[str] = set()
     for entry in servers:
         if not mcp_entry_valid(entry, allow_private=allow_private):
             name = entry.get("name") if isinstance(entry, dict) else "?"
@@ -334,10 +479,17 @@ def load_mcp_servers(
                 flush=True,
             )
             continue
-        if isinstance(entry, dict) and entry.get("tools") == ["*"]:
-            name = entry.get("name") or "mcp"
+        srv_name = str(entry.get("name") or "mcp")
+        if srv_name in seen_names:
             print(
-                f"WARNING: MCP server {name!r} uses \"tools\": [\"*\"] — every "
+                f"mcp config: duplicate server name {srv_name!r} skipped",
+                flush=True,
+            )
+            continue
+        seen_names.add(srv_name)
+        if isinstance(entry, dict) and entry.get("tools") == ["*"]:
+            print(
+                f"WARNING: MCP server {srv_name!r} uses \"tools\": [\"*\"] — every "
                 "tool it exposes will be callable by the model. Review its tool "
                 "surface carefully.",
                 flush=True,
@@ -440,6 +592,7 @@ def get_mcp_approval(
     lock: threading.Lock,
     approval_id: str,
     ttl: int = MCP_APPROVAL_TTL,
+    chat_id: int | None = None,
 ) -> dict | None:
     """Fetch a non-expired pending approval without consuming it."""
     with lock:
@@ -448,6 +601,8 @@ def get_mcp_approval(
             return None
         if time.time() - entry["created"] > ttl:
             approvals.pop(approval_id, None)
+            return None
+        if chat_id is not None and entry["chat_id"] != chat_id:
             return None
         return entry
 
