@@ -44,12 +44,16 @@ to Parallel's anonymous `web_search`/`web_fetch`.
   explicit list. Mutating tools additionally require owner approval (`/approve <id>`
   or `/deny <id>`) unless marked read-only (`"readOnly": ["tool_name"]` or a
   conservative default list: web_search, web_fetch, get_*/read_*/list_*/search_*/fetch_*).
-- `/claim` bootstrap: set `OWNER_CLAIM_TOKEN` to require `/claim <token>`
-  (constant-time compare, rate-limited against brute-force). When both
-  `ALLOWED_USER_IDS` and `OWNER_CLAIM_TOKEN` are unset, unconfigured `/claim`
-  is denied by default (fail-closed); set `ALLOW_OWNER_CLAIM_BOOTSTRAP=true`
-  only if you explicitly want legacy first-private-chat-sender bootstrap.
-  Production should set `ALLOWED_USER_IDS` instead.
+- `/claim` bootstrap: set `OWNER_CLAIM_TOKEN` (minimum 32 characters; generate
+  randomly, e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`)
+  to require `/claim <token>` (constant-time compare, rate-limited against
+  brute-force). Any explicitly configured `OWNER_CLAIM_TOKEN` that is empty or
+  shorter than 32 characters refuses startup (migration note: existing short
+  tokens must be rotated to >= 32 characters). When both `ALLOWED_USER_IDS` and
+  `OWNER_CLAIM_TOKEN` are unset, unconfigured `/claim` is denied by default
+  (fail-closed); set `ALLOW_OWNER_CLAIM_BOOTSTRAP=true` only if you explicitly
+  want legacy first-private-chat-sender bootstrap. Production should set
+  `ALLOWED_USER_IDS` instead.
 - MCP SSRF policy: `mcp.json` URLs are restricted to `http(s)` public hosts by
   default (blocking loopback, RFC1918 private networks, link-local/metadata IPs,
   and restricted redirects). Set `"allowPrivate": true` on a specific server or

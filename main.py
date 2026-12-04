@@ -182,13 +182,6 @@ def load_secrets():
 
 TELEGRAM_TOKEN, GEMINI_API_KEY, ALLOWED_USER_IDS, OWNER_CLAIM_TOKEN = load_secrets()
 
-if OWNER_CLAIM_TOKEN and len(OWNER_CLAIM_TOKEN) < 12:
-    print(
-        "WARNING: OWNER_CLAIM_TOKEN is shorter than 12 characters; use a "
-        "strong random token for production.",
-        flush=True,
-    )
-
 # Fail-closed default for unconfigured /claim bootstrap.
 if not ALLOWED_USER_IDS and not OWNER_CLAIM_TOKEN:
     if ALLOW_OWNER_CLAIM_BOOTSTRAP:

@@ -130,21 +130,47 @@ def parse_allowed_user_ids(raw: str) -> set[int]:
     return allowed
 
 
+MIN_OWNER_CLAIM_TOKEN_LEN = 32
+
+
+def validate_owner_claim_token(token: str, configured: bool) -> str:
+    """Validate OWNER_CLAIM_TOKEN when explicitly configured."""
+    if not configured:
+        return ""
+    cleaned = token.strip()
+    if not cleaned:
+        raise RuntimeError(
+            "OWNER_CLAIM_TOKEN is set but empty; provide a random token of "
+            f"at least {MIN_OWNER_CLAIM_TOKEN_LEN} characters or unset it."
+        )
+    if len(cleaned) < MIN_OWNER_CLAIM_TOKEN_LEN:
+        raise RuntimeError(
+            f"OWNER_CLAIM_TOKEN must be at least {MIN_OWNER_CLAIM_TOKEN_LEN} "
+            "characters; generate a strong random token."
+        )
+    return cleaned
+
+
 def load_secrets(bot_py_path: Path) -> tuple[str, str, set[int], str]:
     """Load required tokens and optional allowlist/claim token (env wins)."""
     token = os.environ.get("TELEGRAM_TOKEN", "").strip()
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     allowed_raw = os.environ.get("ALLOWED_USER_IDS", "").strip()
+    env_claim_present = "OWNER_CLAIM_TOKEN" in os.environ
     claim_token = os.environ.get("OWNER_CLAIM_TOKEN", "").strip()
+    bot_values: dict[str, str] = {}
     if not (token and api_key and (allowed_raw or claim_token)):
-        values = read_bot_py_values(bot_py_path)
-        token = token or values.get("TELEGRAM_TOKEN", "")
-        api_key = api_key or values.get("GEMINI_API_KEY", "")
-        allowed_raw = allowed_raw or values.get("ALLOWED_USER_IDS", "")
-        claim_token = claim_token or values.get("OWNER_CLAIM_TOKEN", "")
+        bot_values = read_bot_py_values(bot_py_path)
+        token = token or bot_values.get("TELEGRAM_TOKEN", "")
+        api_key = api_key or bot_values.get("GEMINI_API_KEY", "")
+        allowed_raw = allowed_raw or bot_values.get("ALLOWED_USER_IDS", "")
+        if not env_claim_present:
+            claim_token = bot_values.get("OWNER_CLAIM_TOKEN", "")
     if not token or not api_key:
         raise RuntimeError(
             "Missing TELEGRAM_TOKEN or GEMINI_API_KEY "
             "(set the environment variables or bot.py)"
         )
-    return token, api_key, parse_allowed_user_ids(allowed_raw), claim_token
+    claim_configured = env_claim_present or ("OWNER_CLAIM_TOKEN" in bot_values)
+    validated_claim = validate_owner_claim_token(claim_token, claim_configured)
+    return token, api_key, parse_allowed_user_ids(allowed_raw), validated_claim
